@@ -1,0 +1,251 @@
+//! File system storage for jobs, builds and logs.
+//!
+//! Layout under the data directory:
+//!
+//! ```text
+//! jobs/<job>.json
+//! builds/<job>/<number>.json
+//! logs/<job>/<number>.log
+//! workspaces/<job>/<number>/
+//! ```
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::error::Result;
+use crate::model::{BuildRecord, Job};
+
+/// File system backed store. Writes are atomic (write to a temp file, then rename).
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// Open or create a store rooted at `root`.
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        fs::create_dir_all(root.join("jobs"))?;
+        fs::create_dir_all(root.join("builds"))?;
+        fs::create_dir_all(root.join("logs"))?;
+        fs::create_dir_all(root.join("workspaces"))?;
+        Ok(Self { root })
+    }
+
+    /// Root directory of the store.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path of a job definition file.
+    pub fn job_path(&self, name: &str) -> PathBuf {
+        self.root.join("jobs").join(format!("{name}.json"))
+    }
+
+    /// Directory holding the builds of a job.
+    pub fn builds_dir(&self, job: &str) -> PathBuf {
+        self.root.join("builds").join(job)
+    }
+
+    /// Path of a build record file.
+    pub fn build_path(&self, job: &str, number: u64) -> PathBuf {
+        self.builds_dir(job).join(format!("{number}.json"))
+    }
+
+    /// Path of the console log of a build.
+    pub fn log_path(&self, job: &str, number: u64) -> PathBuf {
+        self.root
+            .join("logs")
+            .join(job)
+            .join(format!("{number}.log"))
+    }
+
+    /// Workspace directory of a build.
+    pub fn workspace_path(&self, job: &str, number: u64) -> PathBuf {
+        self.root
+            .join("workspaces")
+            .join(job)
+            .join(number.to_string())
+    }
+
+    /// Save a job definition.
+    pub fn save_job(&self, job: &Job) -> Result<()> {
+        write_json_atomic(&self.job_path(&job.name), job)
+    }
+
+    /// Remove a job definition and all of its builds, logs and workspaces.
+    pub fn delete_job(&self, job: &str) -> Result<()> {
+        let job_file = self.job_path(job);
+        if job_file.exists() {
+            fs::remove_file(job_file)?;
+        }
+        for dir in [
+            self.builds_dir(job),
+            self.root.join("logs").join(job),
+            self.root.join("workspaces").join(job),
+        ] {
+            if dir.exists() {
+                fs::remove_dir_all(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load all jobs, sorted by name.
+    pub fn load_jobs(&self) -> Result<Vec<Job>> {
+        let mut jobs = Vec::new();
+        for entry in fs::read_dir(self.root.join("jobs"))? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                let raw = fs::read_to_string(&path)?;
+                jobs.push(serde_json::from_str::<Job>(&raw)?);
+            }
+        }
+        jobs.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(jobs)
+    }
+
+    /// Save a build record.
+    pub fn save_build(&self, build: &BuildRecord) -> Result<()> {
+        let dir = self.builds_dir(&build.job);
+        fs::create_dir_all(&dir)?;
+        write_json_atomic(&dir.join(format!("{}.json", build.number)), build)
+    }
+
+    /// Load all builds of a job, sorted by build number.
+    pub fn load_builds(&self, job: &str) -> Result<Vec<BuildRecord>> {
+        let dir = self.builds_dir(job);
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut builds = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                let raw = fs::read_to_string(&path)?;
+                builds.push(serde_json::from_str::<BuildRecord>(&raw)?);
+            }
+        }
+        builds.sort_by_key(|build| build.number);
+        Ok(builds)
+    }
+
+    /// Create (or truncate) the log file of a build and return its path.
+    pub fn create_log_file(&self, job: &str, number: u64) -> Result<PathBuf> {
+        let path = self.log_path(job, number);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, b"")?;
+        Ok(path)
+    }
+
+    /// Read the console log of a build.
+    pub fn read_log(&self, job: &str, number: u64) -> Result<String> {
+        Ok(fs::read_to_string(self.log_path(job, number))?)
+    }
+}
+
+/// Write JSON to a temp file next to `path`, then rename it into place.
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(value)?;
+    fs::write(&tmp_path, data)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::BuildStatus;
+    use crate::pipeline::{Pipeline, Stage, Step};
+
+    fn sample_job(name: &str) -> Job {
+        Job::new(
+            name,
+            None,
+            Pipeline {
+                stages: vec![Stage {
+                    name: "Build".to_owned(),
+                    steps: vec![Step {
+                        name: None,
+                        sh: "echo hi".to_owned(),
+                    }],
+                }],
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn saves_and_loads_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        assert!(store.load_jobs().unwrap().is_empty());
+
+        store.save_job(&sample_job("zeta")).unwrap();
+        store.save_job(&sample_job("alpha")).unwrap();
+
+        let jobs = store.load_jobs().unwrap();
+        let names: Vec<_> = jobs.iter().map(|job| job.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "zeta"]);
+        assert!(!dir.path().join("jobs").join("alpha.json.tmp").exists());
+    }
+
+    #[test]
+    fn saves_and_loads_builds_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+
+        let mut second = BuildRecord::new_queued("demo", 2);
+        second.mark_running();
+        second.mark_finished(true, None);
+        let first = BuildRecord::new_queued("demo", 1);
+        store.save_build(&second).unwrap();
+        store.save_build(&first).unwrap();
+
+        let builds = store.load_builds("demo").unwrap();
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].number, 1);
+        assert_eq!(builds[0].status, BuildStatus::Queued);
+        assert_eq!(builds[1].number, 2);
+        assert_eq!(builds[1].status, BuildStatus::Success);
+        assert!(store.load_builds("missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn creates_and_reads_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let path = store.create_log_file("demo", 1).unwrap();
+        assert!(path.exists());
+        fs::write(&path, "hello log\n").unwrap();
+        assert_eq!(store.read_log("demo", 1).unwrap(), "hello log\n");
+    }
+
+    #[test]
+    fn delete_job_removes_related_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        store.save_job(&sample_job("demo")).unwrap();
+        store
+            .save_build(&BuildRecord::new_queued("demo", 1))
+            .unwrap();
+        let log_path = store.create_log_file("demo", 1).unwrap();
+        let workspace = store.workspace_path("demo", 1);
+        fs::create_dir_all(&workspace).unwrap();
+
+        store.delete_job("demo").unwrap();
+
+        assert!(!store.job_path("demo").exists());
+        assert!(!store.builds_dir("demo").exists());
+        assert!(!log_path.exists());
+        assert!(!workspace.exists());
+    }
+}

@@ -1,0 +1,4 @@
+/target
+/rustkins-data
+.DS_Store
+**/*.rs.bk

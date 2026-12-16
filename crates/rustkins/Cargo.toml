@@ -1,0 +1,19 @@
+[package]
+name = "rustkins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "HTTP API and server for Rustkins."
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+rustkins-core = { path = "../rustkins-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
