@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rustkins</title>
+  <meta name="description" content="Rustkins — a small, fast, Jenkins-inspired CI server">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="#/" aria-label="Rustkins home">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="2" y="2" width="28" height="28" rx="7" fill="#ffb347"/>
+          <rect x="9" y="8" width="4" height="16" rx="1.5" fill="#14161a"/>
+          <rect x="15" y="8" width="4" height="11" rx="1.5" fill="#14161a"/>
+          <rect x="21" y="8" width="4" height="7" rx="1.5" fill="#14161a"/>
+        </svg>
+        <span class="brand-name">Rustkins</span>
+        <span class="brand-tag">build dashboard</span>
+      </a>
+      <div class="topbar-meta">
+        <span id="version" class="version"></span>
+        <span id="health" class="health" data-state="unknown" title="API connection status">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="health-text">Connecting…</span>
+        </span>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar" aria-label="Jobs">
+        <div class="sidebar-head">
+          <h1>Jobs</h1>
+          <button id="new-job-btn" class="btn btn-primary btn-small" type="button">New job</button>
+        </div>
+        <ul id="job-list" class="job-list"></ul>
+        <p id="job-list-empty" class="sidebar-empty" hidden>No jobs yet. Create one to get started.</p>
+      </aside>
+      <main id="main" class="main"></main>
+    </div>
+  </div>
+
+  <dialog id="job-dialog" class="dialog" aria-labelledby="job-dialog-title">
+    <form id="job-form" method="dialog" novalidate>
+      <header class="dialog-head">
+        <h2 id="job-dialog-title">New job</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <label class="field">
+          <span>Job name</span>
+          <input id="job-name" name="name" type="text" placeholder="demo" autocomplete="off" spellcheck="false" maxlength="128" required>
+          <small>Letters, digits, dot, dash and underscore only.</small>
+        </label>
+        <label class="field">
+          <span>Pipeline (YAML)</span>
+          <textarea id="job-yaml" name="yaml" rows="12" spellcheck="false" required></textarea>
+        </label>
+        <p id="job-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog>Cancel</button>
+        <button id="job-submit" type="submit" class="btn btn-primary">Create job</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="dialog dialog-small" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <header class="dialog-head">
+        <h2 id="confirm-title">Delete job</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <p id="confirm-message"></p>
+      </div>
+      <footer class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog>Cancel</button>
+        <button id="confirm-delete" type="button" class="btn btn-danger">Delete job</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

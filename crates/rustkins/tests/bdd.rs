@@ -17,6 +17,7 @@ pub struct ApiWorld {
     last_status: Option<u16>,
     last_error: Option<String>,
     last_job: Option<serde_json::Value>,
+    last_body: Option<String>,
     last_build: Option<BuildRecord>,
     last_log: Option<String>,
     builds_triggered: Vec<(String, u64)>,
@@ -41,6 +42,7 @@ impl Default for ApiWorld {
             last_status: None,
             last_error: None,
             last_job: None,
+            last_body: None,
             last_build: None,
             last_log: None,
             builds_triggered: Vec::new(),
@@ -59,6 +61,17 @@ impl ApiWorld {
 
     fn base_url(&self) -> String {
         self.server.as_ref().expect("server is running").base_url()
+    }
+
+    fn web_url(&self) -> String {
+        self.server.as_ref().expect("server is running").web_url()
+    }
+
+    fn web_endpoint(&self, path: &str) -> String {
+        self.server
+            .as_ref()
+            .expect("server is running")
+            .web_endpoint(path)
     }
 
     async fn post_job(&mut self, name: &str, pipeline: Pipeline) {
@@ -87,6 +100,7 @@ impl ApiWorld {
             .and_then(|value| value.as_str())
             .map(str::to_owned);
         self.last_job = parsed;
+        self.last_body = Some(text);
     }
 
     fn last_build_ref(&self) -> (String, u64) {
@@ -103,8 +117,7 @@ fn table_rows(step: &Step) -> Vec<Vec<String>> {
         .clone()
 }
 
-async fn start_test_controller(world: &mut ApiWorld) {
-    world.server = Some(TestServer::start(1).await);
+fn reset_world(world: &mut ApiWorld) {
     world.builds_triggered.clear();
     world.second_build = None;
     world.last_build = None;
@@ -112,11 +125,23 @@ async fn start_test_controller(world: &mut ApiWorld) {
     world.last_status = None;
     world.last_error = None;
     world.last_job = None;
+    world.last_body = None;
+}
+
+async fn start_test_controller(world: &mut ApiWorld) {
+    reset_world(world);
+    world.server = Some(TestServer::start(1).await);
 }
 
 #[given(expr = "a running Rustkins controller")]
 async fn start_controller(world: &mut ApiWorld) {
     start_test_controller(world).await;
+}
+
+#[given(expr = "a running Rustkins controller with a web frontend")]
+async fn start_controller_with_web(world: &mut ApiWorld) {
+    reset_world(world);
+    world.server = Some(TestServer::start_with_web(1).await);
 }
 
 #[given(expr = "a running Rustkins controller with one executor")]
@@ -371,6 +396,80 @@ async fn first_build_finishes_before_second_starts(world: &mut ApiWorld) {
         first_finished <= second_started,
         "first build finished at {first_finished}, second started at {second_started}"
     );
+}
+
+#[when(expr = "I open the web frontend home page")]
+async fn open_web_home_page(world: &mut ApiWorld) {
+    let response = world
+        .client
+        .get(world.web_endpoint("/"))
+        .send()
+        .await
+        .expect("GET web frontend home page");
+    world.record(response).await;
+}
+
+#[then(expr = "the page contains {string}")]
+async fn page_contains(world: &mut ApiWorld, needle: String) {
+    let body = world
+        .last_body
+        .as_deref()
+        .expect("a page response was recorded");
+    assert!(
+        body.contains(&needle),
+        "page does not contain '{needle}':\n{body}"
+    );
+}
+
+#[when(expr = "I trigger a build of {string} through the web frontend")]
+async fn trigger_build_via_web(world: &mut ApiWorld, name: String) {
+    let response = world
+        .client
+        .post(world.web_endpoint(&format!("/api/jobs/{name}/builds")))
+        .send()
+        .await
+        .expect("POST build through web frontend");
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "triggering build through the web frontend failed with {status}: {text}"
+    );
+    let build: BuildRecord = serde_json::from_str(&text).expect("parse build");
+    world
+        .builds_triggered
+        .push((build.job.clone(), build.number));
+    world.last_build = Some(build);
+}
+
+#[when(expr = "I wait for the build to finish through the web frontend")]
+async fn wait_for_build_via_web(world: &mut ApiWorld) {
+    let (job, number) = world.last_build_ref();
+    let base = world.web_url();
+    let finished = wait_for_finished(&world.client, &base, &job, number).await;
+    let log = world
+        .client
+        .get(world.web_endpoint(&format!("/api/jobs/{job}/builds/{number}/log")))
+        .send()
+        .await
+        .expect("GET log through web frontend")
+        .text()
+        .await
+        .expect("read log");
+    world.last_log = Some(log);
+    world.last_build = Some(finished);
+}
+
+#[when(expr = "I request the job {string} through the web frontend")]
+async fn request_job_via_web(world: &mut ApiWorld, name: String) {
+    let response = world
+        .client
+        .get(world.web_endpoint(&format!("/api/jobs/{name}")))
+        .send()
+        .await
+        .expect("GET job through web frontend");
+    world.record(response).await;
 }
 
 #[tokio::main]

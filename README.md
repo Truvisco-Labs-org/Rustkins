@@ -2,7 +2,9 @@
 
 Rustkins is a small, self-hosted CI server written in Rust, inspired by Jenkins.
 This first milestone implements the core controller slice: pipeline jobs, a build
-queue with executor slots, console logs, persistent state and a REST API.
+queue with executor slots, console logs, persistent state, a REST API and a web
+dashboard. The dashboard listens on port 18020 and proxies API calls to port
+18021, so you can open it from another device, for example over Tailscale.
 
 ## What works today
 
@@ -18,27 +20,71 @@ queue with executor slots, console logs, persistent state and a REST API.
 - Graceful shutdown on Ctrl-C or SIGTERM: running step process groups are killed
   and active builds are marked failed.
 - Health (`/healthz`) and version (`/api/version`) endpoints.
+- Web dashboard: list, create, trigger and delete jobs, watch builds and read
+  console logs from a browser.
+- Built-in API proxy: the dashboard serves on port 18020, binds `0.0.0.0` by
+  default (reachable by Tailscale IP or name), and forwards `/api/*` and
+  `/healthz` to the API on port 18021.
+- Same-origin protection: state-changing requests (POST, DELETE) whose `Origin`
+  does not match `Host` (or that send `Sec-Fetch-Site: cross-site`) are
+  rejected with 403.
 
 ## Quick start
 
 ```bash
-cargo run -p rustkins -- serve --port 8080 --data-dir ./rustkins-data --executors 2
+cargo run -p rustkins -- serve --data-dir ./rustkins-data --executors 2
 ```
+
+With the defaults:
+
+- Web dashboard: `http://<this-machine-ip>:18020` (for example
+  `http://<tailscale-ip>:18020`). It listens on `0.0.0.0:18020`.
+- API: `http://127.0.0.1:18021` (local only). The dashboard proxies `/api/*`
+  and `/healthz` to this port, so remote clients only need port 18020.
+
+To change the ports or bind addresses:
+
+```bash
+cargo run -p rustkins -- serve \
+  --web-host 0.0.0.0 --web-port 18020 \
+  --api-host 127.0.0.1 --api-port 18021 \
+  --data-dir ./rustkins-data --executors 2
+```
+
+To accept connections on Tailscale only, bind the Tailscale IP instead of all
+interfaces (find it with `tailscale ip -4`):
+
+```bash
+cargo run -p rustkins -- serve --web-host 100.64.0.10 --data-dir ./rustkins-data
+```
+
+The old `--host` and `--port` flags still work as aliases for `--api-host` and
+`--api-port`.
+
+> **Security note:** Rustkins has no login yet, and jobs run shell commands as
+> the server user. The default `--web-host 0.0.0.0` exposes the dashboard on
+> every network interface (LAN, Wi-Fi and Tailscale). Use
+> `--web-host <tailscale-ip>` or a firewall rule if the port must be reachable
+> from the tailnet only. Cross-origin POST and DELETE requests from other web
+> pages are rejected with 403, but that is not authentication.
 
 Create a job from YAML:
 
 ```bash
-curl -X POST "http://127.0.0.1:8080/api/jobs/yaml?name=demo" \
+curl -X POST "http://127.0.0.1:18021/api/jobs/yaml?name=demo" \
   -H "content-type: application/yaml" \
   --data-binary $'stages:\n  - name: Build\n    steps:\n      - sh: echo hello\n'
 ```
 
+The same calls also work through the dashboard port, for example
+`http://<this-machine-ip>:18020/api/jobs/demo`.
+
 Trigger a build, check its state and read the log:
 
 ```bash
-curl -X POST http://127.0.0.1:8080/api/jobs/demo/builds
-curl http://127.0.0.1:8080/api/jobs/demo/builds/1
-curl http://127.0.0.1:8080/api/jobs/demo/builds/1/log
+curl -X POST http://127.0.0.1:18021/api/jobs/demo/builds
+curl http://127.0.0.1:18021/api/jobs/demo/builds/1
+curl http://127.0.0.1:18021/api/jobs/demo/builds/1/log
 ```
 
 ## Pipeline format
@@ -79,9 +125,25 @@ stages:
 
 API errors use JSON: `{"error": "..."}`. Validation and malformed-request
 errors return 400 or 422, missing resources return 404, name conflicts and
-active-build conflicts return 409, and internal errors return 500.
+active-build conflicts return 409, state-changing requests from another origin
+return 403, and internal errors return 500.
 
 Build states: `queued`, `running`, `success`, `failed`.
+
+### Web frontend
+
+The web frontend (port 18020 by default) serves the dashboard at `/`, with its
+assets at `/assets/app.js`, `/assets/styles.css` and `/favicon.svg`. It forwards
+the API paths to the API server:
+
+| Method | Path | Description |
+|---|---|---|
+| ANY | `/api/*` | Proxied to the API server on `127.0.0.1:18021` |
+| GET | `/healthz` | Proxied API health check |
+
+If the API is not reachable, proxied requests return 502 with a JSON error.
+Cross-origin `POST` and `DELETE` requests to the frontend (for example a form
+post from another site) are rejected with 403 before they are proxied.
 
 ## Data directory
 
@@ -107,17 +169,20 @@ cargo test --workspace
 
 - **Unit tests** (`crates/rustkins-core/src/*.rs`): pipeline validation and YAML
   parsing, model rules, store, step runner, controller, queue order, restart recovery.
-- **Integration tests** (`crates/rustkins/tests/api.rs`): start a real server on
-  an ephemeral port and exercise the HTTP API, logs, queue order, persistence
-  across restart and error responses.
+- **Integration tests** (`crates/rustkins/tests/api.rs`, `crates/rustkins/tests/web.rs`):
+  start a real server on an ephemeral port and exercise the HTTP API, logs,
+  queue order, persistence across restart, error responses, the web frontend
+  assets and the API proxy.
 - **BDD tests** (`crates/rustkins/tests/bdd.rs`): Cucumber scenarios from
-  `crates/rustkins/tests/features/*.feature` run against a live server.
+  `crates/rustkins/tests/features/*.feature` run against a live server, including
+  the web frontend and proxy.
 
 Run one suite at a time:
 
 ```bash
 cargo test -p rustkins-core --lib
 cargo test -p rustkins --test api
+cargo test -p rustkins --test web
 cargo test -p rustkins --test bdd
 ```
 
@@ -128,7 +193,8 @@ or macOS.
 
 ```text
 crates/rustkins-core/   model, pipeline, store, runner, controller
-crates/rustkins/        HTTP API, CLI server binary, integration + BDD tests
+crates/rustkins/        HTTP API, web frontend + proxy, CLI binary, integration + BDD tests
+crates/rustkins/web/    embedded web dashboard (HTML, CSS, JS, icon)
 ```
 
 ## Roadmap

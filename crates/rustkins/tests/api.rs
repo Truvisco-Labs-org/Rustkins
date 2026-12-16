@@ -667,3 +667,83 @@ async fn log_can_be_polled_while_multibyte_output_is_written() {
     let final_log = fetch_log(&server, "utf8", 1).await;
     assert!(final_log.contains("héllo € 39"), "{final_log}");
 }
+
+#[tokio::test]
+async fn cross_origin_state_changing_requests_are_rejected() {
+    let server = TestServer::start(1).await;
+    create_job(
+        &server,
+        &sample_job("guarded", &[("Build", &["echo safe"])]),
+    )
+    .await;
+
+    // A form-like cross-origin POST to the YAML endpoint must not create a job.
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/yaml?name=csrf"))
+        .header("origin", "http://evil.example")
+        .header("content-type", "text/plain")
+        .body("stages:\n  - name: Build\n    steps:\n      - sh: echo csrf\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_json_error(response).await;
+
+    // A cross-origin trigger must not queue a build.
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/guarded/builds"))
+        .header("origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_json_error(response).await;
+
+    // `Sec-Fetch-Site: cross-site` without an Origin header is also rejected.
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/guarded/builds"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_json_error(response).await;
+
+    // Nothing was created or queued by the rejected requests.
+    let response = server
+        .client
+        .get(server.endpoint("/api/jobs/csrf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let builds: Vec<BuildRecord> = server
+        .client
+        .get(server.endpoint("/api/jobs/guarded/builds"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        builds.is_empty(),
+        "rejected trigger queued a build: {builds:?}"
+    );
+
+    // Same-origin state-changing requests (Origin matches Host) are allowed.
+    let origin = server.base_url();
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/guarded/builds"))
+        .header("origin", origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let finished = wait_for_finished(&server.client, &server.base_url(), "guarded", 1).await;
+    assert_eq!(finished.status, BuildStatus::Success);
+}

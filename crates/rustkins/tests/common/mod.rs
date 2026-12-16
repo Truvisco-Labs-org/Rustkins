@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use reqwest::Client;
 use rustkins::{
-    BuildRecord, BuildStatus, Config, Controller, NewJob, Pipeline, RunningServer, Stage, Step,
-    spawn_server,
+    BuildRecord, BuildStatus, Config, Controller, NewJob, Pipeline, RunningServer,
+    RunningWebServer, Stage, Step, spawn_server, spawn_web_server,
 };
 use tempfile::TempDir;
 
@@ -14,6 +14,7 @@ use tempfile::TempDir;
 pub struct TestServer {
     tmp: Option<TempDir>,
     server: Option<RunningServer>,
+    web: Option<RunningWebServer>,
     pub client: Client,
 }
 
@@ -26,8 +27,19 @@ impl TestServer {
         Self {
             tmp: Some(tmp),
             server: Some(server),
+            web: None,
             client: Client::new(),
         }
+    }
+
+    /// Start a server with the API and the web frontend (which proxies to the API).
+    pub async fn start_with_web(executors: usize) -> Self {
+        let mut server = Self::start(executors).await;
+        let web = spawn_web_server(server.base_url())
+            .await
+            .expect("start Rustkins web server");
+        server.web = Some(web);
+        server
     }
 
     pub fn base_url(&self) -> String {
@@ -38,6 +50,14 @@ impl TestServer {
         format!("{}{}", self.base_url(), path)
     }
 
+    pub fn web_url(&self) -> String {
+        self.web.as_ref().expect("web server is running").url()
+    }
+
+    pub fn web_endpoint(&self, path: &str) -> String {
+        format!("{}{}", self.web_url(), path)
+    }
+
     pub fn controller(&self) -> &Controller {
         &self.server.as_ref().expect("server is running").controller
     }
@@ -46,8 +66,11 @@ impl TestServer {
         self.tmp.as_ref().expect("data dir exists").path()
     }
 
-    /// Stop the HTTP server and controller, and keep the data directory alive (for restart tests).
+    /// Stop the HTTP servers and controller, and keep the data directory alive (for restart tests).
     pub async fn stop(mut self) -> TempDir {
+        if let Some(web) = self.web.take() {
+            web.shutdown().await;
+        }
         if let Some(server) = self.server.take() {
             server.shutdown().await;
         }
@@ -57,6 +80,9 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
+        if let Some(web) = self.web.take() {
+            web.abort();
+        }
         if let Some(server) = self.server.take() {
             server.abort();
         }
