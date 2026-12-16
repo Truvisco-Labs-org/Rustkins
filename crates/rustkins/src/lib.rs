@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -92,8 +93,10 @@ async fn list_jobs(State(state): State<AppState>) -> Json<Vec<JobSummary>> {
 
 async fn create_job(
     State(state): State<AppState>,
-    Json(new_job): Json<NewJob>,
+    payload: Result<Json<NewJob>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Job>), ApiError> {
+    let Json(new_job) =
+        payload.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     let job = state.controller.create_job(new_job)?;
     Ok((StatusCode::CREATED, Json(job)))
 }
@@ -105,9 +108,11 @@ struct YamlQuery {
 
 async fn create_job_from_yaml(
     State(state): State<AppState>,
-    Query(query): Query<YamlQuery>,
+    query: Result<Query<YamlQuery>, QueryRejection>,
     body: String,
 ) -> Result<(StatusCode, Json<Job>), ApiError> {
+    let Query(query) =
+        query.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     let pipeline = Pipeline::from_yaml_str(&body)?;
     let new_job = NewJob {
         name: query.name,
@@ -156,15 +161,19 @@ async fn trigger_build(
 
 async fn get_build(
     State(state): State<AppState>,
-    Path((name, number)): Path<(String, u64)>,
+    path: Result<Path<(String, u64)>, PathRejection>,
 ) -> Result<Json<BuildRecord>, ApiError> {
+    let Path((name, number)) =
+        path.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     Ok(Json(state.controller.get_build(&name, number)?))
 }
 
 async fn get_log(
     State(state): State<AppState>,
-    Path((name, number)): Path<(String, u64)>,
+    path: Result<Path<(String, u64)>, PathRejection>,
 ) -> Result<Response, ApiError> {
+    let Path((name, number)) =
+        path.map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))?;
     let log = state.controller.read_log(&name, number)?;
     Ok((
         StatusCode::OK,
@@ -193,6 +202,13 @@ impl RunningServer {
     pub fn abort(&self) {
         self.handle.abort();
     }
+
+    /// Stop the HTTP listener, shut down workers, and mark active builds failed.
+    pub async fn shutdown(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+        self.controller.shutdown().await;
+    }
 }
 
 /// Start a controller and HTTP server on an ephemeral local port.
@@ -213,10 +229,36 @@ pub async fn spawn_server(config: Config) -> Result<RunningServer, RustkinsError
     })
 }
 
-/// Start a controller and serve HTTP on `addr` until the task is stopped.
+/// Start a controller and serve HTTP on `addr` until Ctrl-C or SIGTERM.
 pub async fn serve(config: Config, addr: SocketAddr) -> Result<(), RustkinsError> {
     let controller = Controller::start(config).await?;
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app(controller)).await?;
+    axum::serve(listener, app(controller.clone()))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    controller.shutdown().await;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

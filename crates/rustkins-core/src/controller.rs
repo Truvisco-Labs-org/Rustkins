@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::error::{Result, RustkinsError};
 use crate::model::{BuildRecord, Job, JobSummary, NewJob};
@@ -47,6 +49,8 @@ struct Inner {
     jobs: RwLock<HashMap<String, Job>>,
     builds: Mutex<HashMap<String, BTreeMap<u64, BuildRecord>>>,
     queue_tx: mpsc::UnboundedSender<QueuedBuild>,
+    closed: AtomicBool,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 struct QueuedBuild {
@@ -74,7 +78,7 @@ impl Controller {
                     build
                         .mark_finished(false, Some("interrupted by controller restart".to_owned()));
                     store.save_build(&build)?;
-                    append_interrupted_log(&store, &build)?;
+                    append_log_note(&store, &build, "interrupted by controller restart")?;
                 }
                 map.insert(build.number, build);
             }
@@ -87,13 +91,20 @@ impl Controller {
             jobs: RwLock::new(jobs),
             builds: Mutex::new(builds),
             queue_tx,
+            closed: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
         });
 
         let queue_rx = Arc::new(tokio::sync::Mutex::new(queue_rx));
         for _ in 0..config.executors.max(1) {
-            let inner = Arc::clone(&inner);
-            let queue_rx = Arc::clone(&queue_rx);
-            tokio::spawn(worker_loop(inner, queue_rx));
+            let worker_inner = Arc::clone(&inner);
+            let worker_rx = Arc::clone(&queue_rx);
+            let handle = tokio::spawn(worker_loop(worker_inner, worker_rx));
+            inner
+                .workers
+                .lock()
+                .expect("workers lock poisoned")
+                .push(handle);
         }
 
         Ok(Self { inner })
@@ -158,7 +169,17 @@ impl Controller {
 
     /// Queue a new build of `name` and return its queued record.
     pub fn trigger_build(&self, name: &str) -> Result<BuildRecord> {
-        let job = self.get_job(name)?;
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(RustkinsError::QueueClosed);
+        }
+
+        // Hold the jobs read lock until the build is queued so a concurrent
+        // `delete_job` cannot remove the job between the lookup and the insert.
+        let jobs = self.inner.jobs.read().expect("jobs lock poisoned");
+        let job = jobs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RustkinsError::JobNotFound(name.to_owned()))?;
 
         let record = {
             let mut builds = self.inner.builds.lock().expect("builds lock poisoned");
@@ -173,15 +194,13 @@ impl Controller {
             record
         };
 
-        if self
-            .inner
-            .queue_tx
-            .send(QueuedBuild {
-                job,
-                number: record.number,
-            })
-            .is_err()
-        {
+        let queued = self.inner.queue_tx.send(QueuedBuild {
+            job,
+            number: record.number,
+        });
+        drop(jobs);
+
+        if queued.is_err() {
             self.inner.finish_build(
                 name,
                 record.number,
@@ -235,17 +254,65 @@ impl Controller {
     }
 
     /// Read the console log of a build. Queued builds have an empty log.
+    ///
+    /// The log may be written while it is read, so bytes are decoded lossily:
+    /// a multi-byte character split across writes becomes U+FFFD instead of an error.
     pub fn read_log(&self, name: &str, number: u64) -> Result<String> {
         self.get_build(name, number)?;
         let path = self.inner.store.log_path(name, number);
-        if !path.exists() {
-            return Ok(String::new());
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(error.into()),
         }
-        Ok(std::fs::read_to_string(path)?)
+    }
+
+    /// Stop executor workers, terminate running step process groups, and mark active builds failed.
+    ///
+    /// After shutdown, [`Controller::trigger_build`] returns [`RustkinsError::QueueClosed`].
+    pub async fn shutdown(&self) {
+        if self.inner.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let workers: Vec<JoinHandle<()>> = {
+            let mut guard = self.inner.workers.lock().expect("workers lock poisoned");
+            guard.drain(..).collect()
+        };
+        for worker in &workers {
+            worker.abort();
+        }
+        for worker in workers {
+            let _ = worker.await;
+        }
+
+        self.inner
+            .fail_active_builds("interrupted by controller shutdown");
     }
 }
 
 impl Inner {
+    fn fail_active_builds(&self, reason: &str) {
+        let mut builds = self.builds.lock().expect("builds lock poisoned");
+        for (job_name, map) in builds.iter_mut() {
+            for build in map.values_mut().filter(|build| build.status.is_active()) {
+                build.mark_finished(false, Some(reason.to_owned()));
+                if let Err(error) = self.store.save_build(build) {
+                    eprintln!(
+                        "rustkins: could not persist build {job_name}#{}: {error}",
+                        build.number
+                    );
+                }
+                if let Err(error) = append_log_note(&self.store, build, reason) {
+                    eprintln!(
+                        "rustkins: could not write log note for {job_name}#{}: {error}",
+                        build.number
+                    );
+                }
+            }
+        }
+    }
+
     async fn execute_build(self: &Arc<Self>, item: QueuedBuild) {
         let job_name = item.job.name.clone();
         let number = item.number;
@@ -318,7 +385,7 @@ async fn worker_loop(
     }
 }
 
-fn append_interrupted_log(store: &Store, build: &BuildRecord) -> Result<()> {
+fn append_log_note(store: &Store, build: &BuildRecord, note: &str) -> Result<()> {
     use std::io::Write as _;
 
     let path = store.log_path(&build.job, build.number);
@@ -329,7 +396,7 @@ fn append_interrupted_log(store: &Store, build: &BuildRecord) -> Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "Build interrupted by controller restart")?;
+    writeln!(file, "{note}")?;
     writeln!(file, "Finished: FAILURE")?;
     Ok(())
 }
@@ -663,5 +730,107 @@ mod tests {
         let finished = wait_finished(&controller, "recover", 2).await;
         assert_eq!(finished.status, BuildStatus::Success);
         assert!(controller.read_log("recover", 2).unwrap().contains("again"));
+    }
+
+    #[tokio::test]
+    async fn read_log_handles_partial_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::start(Config::new(dir.path())).await.unwrap();
+        controller
+            .create_job(new_job("logs", &[("Build", &["echo done"])]))
+            .unwrap();
+        controller.trigger_build("logs").unwrap();
+        wait_finished(&controller, "logs", 1).await;
+
+        // Simulate a read in the middle of a multi-byte UTF-8 character.
+        let log_path = controller
+            .data_dir()
+            .join("logs")
+            .join("logs")
+            .join("1.log");
+        std::fs::write(&log_path, [b'o', b'k', b' ', 0xE2, 0x82]).unwrap();
+        let log = controller.read_log("logs", 1).unwrap();
+        assert!(log.starts_with("ok "), "{log}");
+        assert!(log.contains('\u{FFFD}'), "{log}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_marks_active_builds_failed_and_rejects_new_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::start(Config::new(dir.path())).await.unwrap();
+        controller
+            .create_job(new_job("long", &[("Work", &["sleep 30; echo done"])]))
+            .unwrap();
+        controller.trigger_build("long").unwrap();
+        wait_status(&controller, "long", 1, BuildStatus::Running).await;
+
+        controller.shutdown().await;
+
+        let build = controller.get_build("long", 1).unwrap();
+        assert_eq!(build.status, BuildStatus::Failed);
+        let error = build.error.expect("error");
+        assert!(error.contains("shutdown"), "{error}");
+        let log = controller.read_log("long", 1).unwrap();
+        assert!(log.contains("shutdown"), "{log}");
+        assert!(log.contains("Finished: FAILURE"), "{log}");
+
+        let trigger = controller.trigger_build("long");
+        assert!(matches!(trigger, Err(RustkinsError::QueueClosed)));
+
+        // A restarted controller recovers cleanly from the persisted state.
+        let restarted = Controller::start(Config::new(dir.path())).await.unwrap();
+        let persisted = restarted.get_build("long", 1).unwrap();
+        assert_eq!(persisted.status, BuildStatus::Failed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_step_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = Controller::start(Config::new(dir.path())).await.unwrap();
+        controller
+            .create_job(new_job(
+                "stubborn",
+                &[("Work", &["sleep 30 & echo $! > child.pid; wait"])],
+            ))
+            .unwrap();
+        controller.trigger_build("stubborn").unwrap();
+        wait_status(&controller, "stubborn", 1, BuildStatus::Running).await;
+
+        let pid_file = controller
+            .data_dir()
+            .join("workspaces")
+            .join("stubborn")
+            .join("1")
+            .join("child.pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let child_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "child pid file was not written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        controller.shutdown().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: signal 0 only checks whether the process exists.
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "child process {child_pid} survived controller shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }

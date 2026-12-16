@@ -5,6 +5,7 @@ use common::{
 };
 use reqwest::StatusCode;
 use rustkins::{BuildRecord, BuildStatus, Config, Job, JobSummary, NewJob, Pipeline};
+use serde_json::json;
 
 async fn create_job(server: &TestServer, job: &NewJob) -> Job {
     let response = server
@@ -541,4 +542,128 @@ async fn deleting_a_job_with_an_active_build_is_rejected() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+async fn assert_json_error(response: reqwest::Response) {
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        content_type.starts_with("application/json"),
+        "content-type was {content_type}"
+    );
+    let body: serde_json::Value = response.json().await.expect("JSON error body");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_requests_return_json_errors() {
+    let server = TestServer::start(1).await;
+
+    // Malformed JSON body.
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs"))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_json_error(response).await;
+
+    // Missing required JSON field.
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs"))
+        .json(&json!({ "name": "no-pipeline" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_json_error(response).await;
+
+    // Missing query parameter.
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/yaml"))
+        .body("stages: []\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_json_error(response).await;
+
+    // Build number is not a number.
+    create_job(&server, &sample_job("demo", &[("Build", &["echo hi"])])).await;
+    let response = server
+        .client
+        .get(server.endpoint("/api/jobs/demo/builds/not-a-number"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_json_error(response).await;
+}
+
+#[tokio::test]
+async fn log_can_be_polled_while_multibyte_output_is_written() {
+    let server = TestServer::start(1).await;
+    let job = sample_job(
+        "utf8",
+        &[(
+            "Speak",
+            &[
+                "i=0; while [ $i -lt 40 ]; do printf 'héllo € %s\\n' \"$i\"; i=$((i+1)); sleep 0.02; done",
+            ],
+        )],
+    );
+    create_job(&server, &job).await;
+    trigger(&server, "utf8").await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut saw_content = false;
+    loop {
+        let response = server
+            .client
+            .get(server.endpoint("/api/jobs/utf8/builds/1/log"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "log polling must not fail while the build runs"
+        );
+        let text = response.text().await.unwrap();
+        if text.contains("héllo €") {
+            saw_content = true;
+        }
+
+        let build = fetch_build(&server.client, &server.base_url(), "utf8", 1).await;
+        if build.status.is_finished() {
+            assert_eq!(build.status, BuildStatus::Success);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "utf8 build did not finish in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    assert!(
+        saw_content,
+        "log should contain multibyte output while polling"
+    );
+    let final_log = fetch_log(&server, "utf8", 1).await;
+    assert!(final_log.contains("héllo € 39"), "{final_log}");
 }

@@ -86,16 +86,24 @@ async fn run_step(step: &Step, ctx: &RunContext, log: &LogSink) -> Result<(), St
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // Give the step its own process group so cancellation can kill its whole process tree.
+        command.process_group(0);
+    }
 
-    let mut child: Child = command
+    let child: Child = command
         .spawn()
         .map_err(|error| format!("could not start command: {error}"))?;
+    let mut guard = ChildGuard::new(child);
 
-    let stdout = child
+    let stdout = guard
+        .child
         .stdout
         .take()
         .ok_or_else(|| "stdout pipe was not captured".to_owned())?;
-    let stderr = child
+    let stderr = guard
+        .child
         .stderr
         .take()
         .ok_or_else(|| "stderr pipe was not captured".to_owned())?;
@@ -103,10 +111,12 @@ async fn run_step(step: &Step, ctx: &RunContext, log: &LogSink) -> Result<(), St
     let stdout_task = tokio::spawn(pump(stdout, log.sender()));
     let stderr_task = tokio::spawn(pump(stderr, log.sender()));
 
-    let status = child
+    let status = guard
+        .child
         .wait()
         .await
         .map_err(|error| format!("could not wait for command: {error}"))?;
+    guard.disarm();
     let _ = stdout_task.await;
     let _ = stderr_task.await;
 
@@ -129,6 +139,49 @@ fn shell_command(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.arg("-c").arg(script);
         command
+    }
+}
+
+/// Kills the step process tree when the runner future is dropped (cancel, shutdown, panic).
+struct ChildGuard {
+    child: Child,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    armed: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id().map(|id| id as i32);
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // The child leads its own process group (`process_group(0)`), so a negative
+            // pid kills the shell and every process it started.
+            // SAFETY: `kill` has no memory safety requirements.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.start_kill();
     }
 }
 

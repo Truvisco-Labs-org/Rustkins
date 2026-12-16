@@ -11,9 +11,12 @@ queue with executor slots, console logs, persistent state and a REST API.
 - Build queue with a configurable number of executor slots (first in, first out).
 - A fresh workspace per build. Steps get these environment variables:
   `RUSTKINS_JOB`, `RUSTKINS_BUILD_NUMBER`, `RUSTKINS_WORKSPACE`.
-- Console log per build, written while the build runs.
+- Console log per build, written while the build runs and safe to read while
+  non-ASCII output is being written.
 - Jobs, build history and logs are stored on disk and reloaded after a restart.
 - Queued or running builds are marked **failed** if the controller restarts.
+- Graceful shutdown on Ctrl-C or SIGTERM: running step process groups are killed
+  and active builds are marked failed.
 - Health (`/healthz`) and version (`/api/version`) endpoints.
 
 ## Quick start
@@ -74,8 +77,9 @@ stages:
 | GET | `/api/jobs/{name}/builds/{number}` | Get a build record |
 | GET | `/api/jobs/{name}/builds/{number}/log` | Console log as plain text |
 
-Errors use JSON: `{"error": "..."}`. Validation errors return 400, missing
-resources return 404, name conflicts and active-build conflicts return 409.
+API errors use JSON: `{"error": "..."}`. Validation and malformed-request
+errors return 400 or 422, missing resources return 404, name conflicts and
+active-build conflicts return 409, and internal errors return 500.
 
 Build states: `queued`, `running`, `success`, `failed`.
 
@@ -91,7 +95,9 @@ Build states: `queued`, `running`, `success`, `failed`.
 
 JSON writes go to a temp file and are renamed into place. On startup, any build
 left in `queued` or `running` state is marked `failed` with an "interrupted by
-controller restart" error, and its log gets an interruption note.
+controller restart" error, and its log gets an interruption note. On graceful
+shutdown (Ctrl-C or SIGTERM), running step process groups are killed and active
+builds are marked failed with an "interrupted by controller shutdown" error.
 
 ## Tests
 

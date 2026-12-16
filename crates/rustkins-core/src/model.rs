@@ -61,7 +61,29 @@ pub fn validate_job_name(name: &str) -> Result<()> {
             "job name '{name}' may only contain letters, digits, '-', '_' and '.'"
         )));
     }
+    if name.ends_with('.') {
+        return Err(RustkinsError::Validation(format!(
+            "job name '{name}' must not end with '.'"
+        )));
+    }
+    if is_windows_reserved_name(name) {
+        return Err(RustkinsError::Validation(format!(
+            "job name '{name}' is reserved on Windows"
+        )));
+    }
     Ok(())
+}
+
+/// Windows treats these device names as reserved even with an extension or in mixed case.
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    if matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = base.as_bytes();
+    bytes.len() == 4
+        && (base.starts_with("COM") || base.starts_with("LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
 }
 
 impl Job {
@@ -220,8 +242,25 @@ mod tests {
 
     #[test]
     fn accepts_common_job_names() {
-        for name in ["demo", "my-job", "build_1", "release.v2"] {
+        for name in [
+            "demo",
+            "my-job",
+            "build_1",
+            "release.v2",
+            "console",
+            "com10",
+        ] {
             assert!(validate_job_name(name).is_ok(), "{name} should be valid");
+        }
+    }
+
+    #[test]
+    fn rejects_windows_reserved_and_trailing_dot_names() {
+        for name in ["con", "NUL", "Com1", "lpt9.log", "aux", "release."] {
+            assert!(
+                validate_job_name(name).is_err(),
+                "{name:?} should be rejected"
+            );
         }
     }
 

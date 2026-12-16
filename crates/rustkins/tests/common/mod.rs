@@ -46,12 +46,11 @@ impl TestServer {
         self.tmp.as_ref().expect("data dir exists").path()
     }
 
-    /// Stop the HTTP server and keep the data directory alive (for restart tests).
+    /// Stop the HTTP server and controller, and keep the data directory alive (for restart tests).
     pub async fn stop(mut self) -> TempDir {
         if let Some(server) = self.server.take() {
-            server.abort();
+            server.shutdown().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
         self.tmp.take().expect("data dir exists")
     }
 }
