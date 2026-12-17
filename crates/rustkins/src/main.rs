@@ -8,7 +8,7 @@ use rustkins::{
 };
 use serde::Deserialize;
 
-/// Default listen port matches the book14 homelab proxy upstream `api_rustkins`.
+/// Default listen port matches the book16 homelab proxy upstream `api_rustkins`.
 const DEFAULT_PORT: u16 = 18021;
 
 #[derive(Debug, Parser)]

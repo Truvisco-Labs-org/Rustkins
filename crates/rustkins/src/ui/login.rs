@@ -49,6 +49,15 @@ fn safe_next(next: Option<&str>) -> String {
     }
 }
 
+/// True when a reverse proxy reports that the browser used HTTPS.
+fn forwarded_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+}
+
 fn login_body(
     next: &str,
     error: Option<&str>,
@@ -164,7 +173,12 @@ pub(super) async fn login_form(
             Some("Could not create a login session."),
         );
     };
-    let cookie = format!("{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/");
+    let secure = if forwarded_https(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/{secure}");
     (
         StatusCode::SEE_OTHER,
         [(header::LOCATION, next), (header::SET_COOKIE, cookie)],
@@ -345,7 +359,12 @@ pub(super) async fn logout_form(State(state): State<AppState>, headers: HeaderMa
         state.auth.remove_session(&session_id);
     }
     let target = if state.auth.enabled() { "/login" } else { "/" };
-    let cookie = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let secure = if forwarded_https(&headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
     (
         StatusCode::SEE_OTHER,
         [

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Installed at ~/Library/LaunchAgents/com.portnumber53.rustkins.plist on book16. -->
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.portnumber53.rustkins</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/zsh</string>
+		<string>-c</string>
+		<string>if [ -f /Users/grimlock/TRUVISCO/Rustkins/rustkins-data/google.env ]; then set -a; . /Users/grimlock/TRUVISCO/Rustkins/rustkins-data/google.env; set +a; fi; exec /Users/grimlock/.local/bin/rustkins serve --data-dir /Users/grimlock/TRUVISCO/Rustkins/rustkins-data</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/grimlock/Library/Logs/Rustkins/rustkins.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/grimlock/Library/Logs/Rustkins/rustkins.out.log</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/grimlock/TRUVISCO/Rustkins</string>
+</dict>
+</plist>

@@ -87,24 +87,29 @@ main content column and a right sidebar with navigation and Build History.
 
 ## Ports and homelab proxy
 
-Rustkins listens on port `18021` by default. This matches the book14 homelab
+Rustkins listens on port `18021` by default. This matches the book16 homelab
 reverse proxy:
 
-- Public `rustkins14.dev.portnumber53.com` maps to
-  `rustkins.dev14.portnumber53.com`. On book14, the local `30-rustkins.conf`
+- Public `rustkins16.dev.portnumber53.com` maps to
+  `rustkins.dev16.portnumber53.com`. On book16, the local `30-rustkins.conf`
   vhost sends all paths for that host to port `18021`, so the root URL serves
   the built-in Rustkins web UI and API directly. Port `18020` stays free for a
   future Vite+React frontend.
-- Public `api-rustkins14.dev.portnumber53.com` maps to
-  `api-rustkins.dev14.portnumber53.com` and also reaches port `18021` for API
+- Public `api-rustkins16.dev.portnumber53.com` maps to
+  `api-rustkins.dev16.portnumber53.com` and also reaches port `18021` for API
   calls and Git webhooks. Browser requests to `/login` and `/auth/google` on
-  the API host redirect to `https://rustkins14.dev.portnumber53.com` so the
+  the API host redirect to `https://rustkins16.dev.portnumber53.com` so the
   Google sign-in state cookie and callback share the root origin.
+
+On book14, a matching `30-rustkins.conf` vhost serves
+`rustkins14.dev.portnumber53.com` and `api-rustkins14.dev.portnumber53.com` on
+port `18021`.
 
 This repository contains the Rust web UI and API, but no Vite+React frontend.
 For Google sign-in, set
-`RUSTKINS_GOOGLE_REDIRECT_URL=https://rustkins14.dev.portnumber53.com/auth/google/callback`
-and add that URL as an Authorized redirect URI in Google Cloud Console.
+`RUSTKINS_GOOGLE_REDIRECT_URL=https://rustkins16.dev.portnumber53.com/auth/google/callback`
+and add that URL as an Authorized redirect URI in Google Cloud Console. A copy
+of the book16 vhost is in `packaging/30-rustkins.conf`.
 
 ## Quick start
 
@@ -367,8 +372,8 @@ Google `email_verified` value must be `true`. Any other account is rejected with
    application**.
 2. Add an authorized redirect URI equal to your Rustkins URL followed by
    `/auth/google/callback`, for example
-   `https://rustkins.example.com/auth/google/callback`. For the book14 homelab,
-   use `https://rustkins14.dev.portnumber53.com/auth/google/callback` (see Ports
+   `https://rustkins.example.com/auth/google/callback`. For the book16 homelab,
+   use `https://rustkins16.dev.portnumber53.com/auth/google/callback` (see Ports
    and homelab proxy).
 3. Start Rustkins with all three Google OAuth values:
 
@@ -475,13 +480,14 @@ access to `/var/lib/rustkins`. It reads optional OAuth settings from
 `sudo -u rustkins rustkins token create --data-dir /var/lib/rustkins ...`
 before using authenticated routes.
 
-On macOS book14, Rustkins runs as the user LaunchAgent
+On macOS book16, Rustkins runs as the user LaunchAgent
 `~/Library/LaunchAgents/com.portnumber53.rustkins.plist` (label
 `com.portnumber53.rustkins`). It starts at login, keeps the installed binary
 `~/.local/bin/rustkins` running on `127.0.0.1:18021`, loads
-`rustkins-data/google.env`, and writes logs to `~/Library/Logs/Rustkins/`.
-After rebuilding `target/release/rustkins`, install it to
-`~/.local/bin/rustkins` and run
+`rustkins-data/google.env` when the file exists, and writes logs to
+`~/Library/Logs/Rustkins/`. A copy of the plist is in
+`packaging/com.portnumber53.rustkins.plist`. After rebuilding
+`target/release/rustkins`, install it to `~/.local/bin/rustkins` and run
 `launchctl kickstart -k gui/$(id -u)/com.portnumber53.rustkins` to start the
 new binary.
 

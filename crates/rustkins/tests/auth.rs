@@ -404,3 +404,72 @@ async fn serve_refuses_non_local_address_without_tokens() {
     assert!(message.contains("non-local"), "{message}");
     assert!(message.contains("token"), "{message}");
 }
+
+#[tokio::test]
+async fn token_login_and_logout_cookies_are_secure_behind_https_proxy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = TokenStore::new(tmp.path())
+        .create("writer", Role::Write)
+        .unwrap();
+    let server = spawn_server(Config::new(tmp.path()).with_executors(1))
+        .await
+        .unwrap();
+    let base = server.url();
+    let http = client();
+
+    let response = http
+        .post(format!("{base}/login"))
+        .header("x-forwarded-proto", "https")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("token={}&next=%2F", token.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(cookie.contains("; Secure"), "{cookie}");
+    assert!(cookie.contains("HttpOnly"), "{cookie}");
+    assert!(cookie.contains("SameSite=Lax"), "{cookie}");
+
+    let logout = http
+        .post(format!("{base}/logout"))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", cookie.split(';').next().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+    let cleared = logout
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(cleared.contains("; Secure"), "{cleared}");
+
+    let response = http
+        .post(format!("{base}/login"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("token={}&next=%2F", token.token))
+        .send()
+        .await
+        .unwrap();
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(!cookie.contains("Secure"), "{cookie}");
+
+    server.shutdown().await;
+}
