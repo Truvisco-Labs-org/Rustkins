@@ -69,6 +69,8 @@ impl ApiWorld {
                 name: name.to_owned(),
                 description: None,
                 pipeline,
+                max_concurrent: None,
+                parameters: Vec::new(),
             })
             .send()
             .await
@@ -156,7 +158,18 @@ async fn create_job_with_stages(world: &mut ApiWorld, name: String, step: &Step)
 
 #[when(expr = "I create a job {string} with no stages")]
 async fn create_job_with_no_stages(world: &mut ApiWorld, name: String) {
-    world.post_job(&name, Pipeline { stages: vec![] }).await;
+    world
+        .post_job(
+            &name,
+            Pipeline {
+                stages: vec![],
+                artifacts: Vec::new(),
+                env: Default::default(),
+                secrets: Vec::new(),
+                post: Default::default(),
+            },
+        )
+        .await;
 }
 
 #[then(expr = "the response status is {int}")]

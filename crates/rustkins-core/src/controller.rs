@@ -1,16 +1,20 @@
 //! Controller: owns jobs, builds, the queue and the executor workers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::error::{Result, RustkinsError};
-use crate::model::{BuildRecord, Job, JobSummary, NewJob};
-use crate::runner::{RunContext, run_pipeline};
+use crate::model::{
+    ArtifactInfo, BuildRecord, BuildStatus, ExecutorState, Job, JobSummary, NewJob, ParameterDef,
+    QueueState, TriggerOptions, UpdateJob,
+};
+use crate::runner::{RunContext, RunFailure, run_pipeline_cancellable};
+use crate::secrets::SecretStore;
 use crate::store::Store;
 
 /// Controller configuration.
@@ -20,7 +24,18 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Maximum number of builds that run at the same time.
     pub executors: usize,
+    /// Allow a non-local listen address when no API tokens are configured.
+    pub allow_anonymous: bool,
+    /// Keep at most this many finished builds per job (`None` keeps all).
+    pub keep_builds: Option<usize>,
+    /// Maximum number of console log bytes to write for a build.
+    pub max_log_bytes: u64,
 }
+
+/// Default number of finished builds kept per job.
+pub const DEFAULT_KEEP_BUILDS: usize = 20;
+/// Default console log size limit (10 MiB).
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 impl Config {
     /// Create a configuration with one executor.
@@ -28,12 +43,33 @@ impl Config {
         Self {
             data_dir: data_dir.into(),
             executors: 1,
+            allow_anonymous: false,
+            keep_builds: Some(DEFAULT_KEEP_BUILDS),
+            max_log_bytes: DEFAULT_MAX_LOG_BYTES,
         }
     }
 
     /// Set the number of executor slots (minimum 1).
     pub fn with_executors(mut self, executors: usize) -> Self {
         self.executors = executors.max(1);
+        self
+    }
+
+    /// Allow a non-local listen address when authentication is off.
+    pub fn with_allow_anonymous(mut self, allow: bool) -> Self {
+        self.allow_anonymous = allow;
+        self
+    }
+
+    /// Set how many finished builds each job keeps (minimum 1).
+    pub fn with_keep_builds(mut self, keep: usize) -> Self {
+        self.keep_builds = Some(keep.max(1));
+        self
+    }
+
+    /// Set the console log size limit in bytes (minimum 1).
+    pub fn with_max_log_bytes(mut self, bytes: u64) -> Self {
+        self.max_log_bytes = bytes.max(1);
         self
     }
 }
@@ -48,9 +84,20 @@ struct Inner {
     store: Store,
     jobs: RwLock<HashMap<String, Job>>,
     builds: Mutex<HashMap<String, BTreeMap<u64, BuildRecord>>>,
-    queue_tx: mpsc::UnboundedSender<QueuedBuild>,
+    scheduler: Mutex<SchedulerState>,
+    queue_notify: Notify,
+    executor_count: usize,
+    cancellations: Mutex<HashMap<(String, u64), watch::Sender<bool>>>,
     closed: AtomicBool,
     workers: Mutex<Vec<JoinHandle<()>>>,
+    keep_builds: Option<usize>,
+    max_log_bytes: u64,
+}
+
+#[derive(Default)]
+struct SchedulerState {
+    queue: VecDeque<QueuedBuild>,
+    running: HashMap<String, usize>,
 }
 
 struct QueuedBuild {
@@ -64,6 +111,7 @@ impl Controller {
     /// Must be called inside a Tokio runtime.
     pub async fn start(config: Config) -> Result<Self> {
         let store = Store::new(&config.data_dir)?;
+        let max_log_bytes = config.max_log_bytes.max(1);
 
         let mut jobs = HashMap::new();
         for job in store.load_jobs()? {
@@ -71,35 +119,69 @@ impl Controller {
         }
 
         let mut builds: HashMap<String, BTreeMap<u64, BuildRecord>> = HashMap::new();
+        let mut requeue = Vec::new();
         for job_name in jobs.keys() {
             let mut map = BTreeMap::new();
             for mut build in store.load_builds(job_name)? {
-                if build.status.is_active() {
-                    build
-                        .mark_finished(false, Some("interrupted by controller restart".to_owned()));
-                    store.save_build(&build)?;
-                    append_log_note(&store, &build, "interrupted by controller restart")?;
+                match build.status {
+                    BuildStatus::Running => {
+                        build.mark_finished(
+                            false,
+                            Some("interrupted by controller restart".to_owned()),
+                        );
+                        store.save_build(&build)?;
+                        append_log_note(
+                            &store,
+                            &build,
+                            "interrupted by controller restart",
+                            "Finished: FAILURE",
+                            max_log_bytes,
+                        )?;
+                    }
+                    BuildStatus::Queued => {
+                        requeue.push((build.queued_at, job_name.clone(), build.number));
+                    }
+                    _ => {}
                 }
                 map.insert(build.number, build);
             }
             builds.insert(job_name.clone(), map);
         }
 
-        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedBuild>();
+        let executor_count = config.executors.max(1);
         let inner = Arc::new(Inner {
             store,
             jobs: RwLock::new(jobs),
             builds: Mutex::new(builds),
-            queue_tx,
+            scheduler: Mutex::new(SchedulerState::default()),
+            queue_notify: Notify::new(),
+            executor_count,
+            cancellations: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
+            keep_builds: config.keep_builds,
+            max_log_bytes,
         });
 
-        let queue_rx = Arc::new(tokio::sync::Mutex::new(queue_rx));
-        for _ in 0..config.executors.max(1) {
+        // Put builds that were queued before the restart back in the queue in
+        // their original queue order.
+        requeue.sort_by_key(|(queued_at, _, _)| *queued_at);
+        {
+            let jobs = inner.jobs.read().expect("jobs lock poisoned");
+            let mut scheduler = inner.scheduler.lock().expect("scheduler lock poisoned");
+            for (_, job_name, number) in requeue {
+                if let Some(job) = jobs.get(&job_name) {
+                    scheduler.queue.push_back(QueuedBuild {
+                        job: job.clone(),
+                        number,
+                    });
+                }
+            }
+        }
+
+        for _ in 0..executor_count {
             let worker_inner = Arc::clone(&inner);
-            let worker_rx = Arc::clone(&queue_rx);
-            let handle = tokio::spawn(worker_loop(worker_inner, worker_rx));
+            let handle = tokio::spawn(worker_loop(worker_inner));
             inner
                 .workers
                 .lock()
@@ -136,13 +218,31 @@ impl Controller {
 
     /// Create and persist a job.
     pub fn create_job(&self, new_job: NewJob) -> Result<Job> {
-        let job = Job::new(new_job.name, new_job.description, new_job.pipeline)?;
+        let job = Job::new(new_job.name, new_job.description, new_job.pipeline)?
+            .with_max_concurrent(new_job.max_concurrent)?
+            .with_parameters(new_job.parameters)?;
         let mut jobs = self.inner.jobs.write().expect("jobs lock poisoned");
         if jobs.contains_key(&job.name) {
             return Err(RustkinsError::JobExists(job.name));
         }
         self.inner.store.save_job(&job)?;
         jobs.insert(job.name.clone(), job.clone());
+        Ok(job)
+    }
+
+    /// Replace the mutable fields of an existing job.
+    ///
+    /// Builds already queued or running keep the definition they captured.
+    pub fn update_job(&self, name: &str, update: UpdateJob) -> Result<Job> {
+        let job = Job::new(name, update.description, update.pipeline)?
+            .with_max_concurrent(update.max_concurrent)?
+            .with_parameters(update.parameters)?;
+        let mut jobs = self.inner.jobs.write().expect("jobs lock poisoned");
+        if !jobs.contains_key(name) {
+            return Err(RustkinsError::JobNotFound(name.to_owned()));
+        }
+        self.inner.store.save_job(&job)?;
+        jobs.insert(name.to_owned(), job.clone());
         Ok(job)
     }
 
@@ -169,6 +269,16 @@ impl Controller {
 
     /// Queue a new build of `name` and return its queued record.
     pub fn trigger_build(&self, name: &str) -> Result<BuildRecord> {
+        self.trigger_build_with_options(name, TriggerOptions::default())
+    }
+
+    /// Queue a build with an optional branch, commit and cause.
+    pub fn trigger_build_with_options(
+        &self,
+        name: &str,
+        options: TriggerOptions,
+    ) -> Result<BuildRecord> {
+        let options = options.normalized()?;
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(RustkinsError::QueueClosed);
         }
@@ -181,11 +291,17 @@ impl Controller {
             .cloned()
             .ok_or_else(|| RustkinsError::JobNotFound(name.to_owned()))?;
 
+        let parameters = resolve_parameters(&job.parameters, &options.parameters)?;
+
         let record = {
             let mut builds = self.inner.builds.lock().expect("builds lock poisoned");
             let map = builds.entry(name.to_owned()).or_default();
             let number = map.keys().next_back().copied().unwrap_or(0) + 1;
-            let record = BuildRecord::new_queued(name, number);
+            let mut record = BuildRecord::new_queued(name, number);
+            record.branch = options.branch.clone();
+            record.commit = options.commit.clone();
+            record.caused_by = options.cause.clone();
+            record.parameters = parameters;
             map.insert(number, record.clone());
             if let Err(error) = self.inner.store.save_build(&record) {
                 map.remove(&number);
@@ -194,23 +310,139 @@ impl Controller {
             record
         };
 
-        let queued = self.inner.queue_tx.send(QueuedBuild {
-            job,
-            number: record.number,
-        });
+        let accepted = {
+            let mut scheduler = self
+                .inner
+                .scheduler
+                .lock()
+                .expect("scheduler lock poisoned");
+            if self.inner.closed.load(Ordering::SeqCst) {
+                false
+            } else {
+                scheduler.queue.push_back(QueuedBuild {
+                    job,
+                    number: record.number,
+                });
+                true
+            }
+        };
         drop(jobs);
 
-        if queued.is_err() {
+        if !accepted {
             self.inner.finish_build(
                 name,
                 record.number,
-                false,
+                BuildStatus::Failed,
                 Some("build queue is closed".to_owned()),
             );
             return Err(RustkinsError::QueueClosed);
         }
+        self.inner.queue_notify.notify_waiters();
 
         Ok(record)
+    }
+
+    /// Snapshot of executor slots, running builds and queued builds.
+    pub fn queue_state(&self) -> QueueState {
+        let builds = self.inner.builds.lock().expect("builds lock poisoned");
+        let scheduler = self
+            .inner
+            .scheduler
+            .lock()
+            .expect("scheduler lock poisoned");
+
+        let mut running: Vec<BuildRecord> = builds
+            .values()
+            .flat_map(|map| map.values())
+            .filter(|build| build.status == BuildStatus::Running)
+            .cloned()
+            .collect();
+        running.sort_by(|a, b| a.job.cmp(&b.job).then(a.number.cmp(&b.number)));
+
+        let queued: Vec<BuildRecord> = scheduler
+            .queue
+            .iter()
+            .filter_map(|item| {
+                builds
+                    .get(&item.job.name)
+                    .and_then(|map| map.get(&item.number))
+                    .cloned()
+            })
+            .collect();
+
+        let total = self.inner.executor_count;
+        let busy = scheduler.running.values().sum::<usize>().min(total);
+        QueueState {
+            executors: ExecutorState {
+                total,
+                busy,
+                idle: total.saturating_sub(busy),
+            },
+            running,
+            queued,
+        }
+    }
+
+    /// Cancel a queued or running build. Returns the updated record.
+    ///
+    /// A queued build is marked cancelled immediately and never starts.
+    /// A running build is marked cancelled at once, and its step process tree
+    /// is killed by the executor worker.
+    pub fn cancel_build(&self, name: &str, number: u64) -> Result<BuildRecord> {
+        let jobs = self.inner.jobs.read().expect("jobs lock poisoned");
+        if !jobs.contains_key(name) {
+            return Err(RustkinsError::JobNotFound(name.to_owned()));
+        }
+
+        let (cancelled, sender, was_queued) = {
+            let mut builds = self.inner.builds.lock().expect("builds lock poisoned");
+            let record = builds
+                .get_mut(name)
+                .and_then(|map| map.get_mut(&number))
+                .ok_or_else(|| RustkinsError::BuildNotFound {
+                    job: name.to_owned(),
+                    number,
+                })?;
+            match record.status {
+                BuildStatus::Queued | BuildStatus::Running => {
+                    let was_queued = record.status == BuildStatus::Queued;
+                    record.mark_cancelled(Some("cancelled by user".to_owned()));
+                    let cancelled = record.clone();
+                    let sender = if was_queued {
+                        None
+                    } else {
+                        self.inner
+                            .cancellations
+                            .lock()
+                            .expect("cancellations lock poisoned")
+                            .get(&(name.to_owned(), number))
+                            .cloned()
+                    };
+                    (cancelled, sender, was_queued)
+                }
+                _ => {
+                    return Err(RustkinsError::BuildNotActive {
+                        job: name.to_owned(),
+                        number,
+                    });
+                }
+            }
+        };
+        drop(jobs);
+
+        self.inner.store.save_build(&cancelled)?;
+        if was_queued {
+            append_log_note(
+                &self.inner.store,
+                &cancelled,
+                "cancelled by user before the build started",
+                "Finished: CANCELLED",
+                self.inner.max_log_bytes,
+            )?;
+        } else if let Some(sender) = sender {
+            let _ = sender.send(true);
+        }
+        Ok(cancelled)
     }
 
     /// List builds of a job, oldest first.
@@ -267,6 +499,25 @@ impl Controller {
         }
     }
 
+    /// List archived artifacts of a build.
+    pub fn list_artifacts(&self, name: &str, number: u64) -> Result<Vec<ArtifactInfo>> {
+        self.get_build(name, number)?;
+        self.inner.store.list_artifacts(name, number)
+    }
+
+    /// Read one archived artifact file of a build.
+    pub fn read_artifact(&self, name: &str, number: u64, path: &str) -> Result<Vec<u8>> {
+        self.get_build(name, number)?;
+        match self.inner.store.read_artifact(name, number, path)? {
+            Some(bytes) => Ok(bytes),
+            None => Err(RustkinsError::ArtifactNotFound {
+                job: name.to_owned(),
+                number,
+                path: path.to_owned(),
+            }),
+        }
+    }
+
     /// Stop executor workers, terminate running step process groups, and mark active builds failed.
     ///
     /// After shutdown, [`Controller::trigger_build`] returns [`RustkinsError::QueueClosed`].
@@ -287,15 +538,23 @@ impl Controller {
         }
 
         self.inner
-            .fail_active_builds("interrupted by controller shutdown");
+            .fail_running_builds("interrupted by controller shutdown");
+        self.inner
+            .cancellations
+            .lock()
+            .expect("cancellations lock poisoned")
+            .clear();
     }
 }
 
 impl Inner {
-    fn fail_active_builds(&self, reason: &str) {
+    fn fail_running_builds(&self, reason: &str) {
         let mut builds = self.builds.lock().expect("builds lock poisoned");
         for (job_name, map) in builds.iter_mut() {
-            for build in map.values_mut().filter(|build| build.status.is_active()) {
+            for build in map
+                .values_mut()
+                .filter(|build| build.status == BuildStatus::Running)
+            {
                 build.mark_finished(false, Some(reason.to_owned()));
                 if let Err(error) = self.store.save_build(build) {
                     eprintln!(
@@ -303,7 +562,13 @@ impl Inner {
                         build.number
                     );
                 }
-                if let Err(error) = append_log_note(&self.store, build, reason) {
+                if let Err(error) = append_log_note(
+                    &self.store,
+                    build,
+                    reason,
+                    "Finished: FAILURE",
+                    self.max_log_bytes,
+                ) {
                     eprintln!(
                         "rustkins: could not write log note for {job_name}#{}: {error}",
                         build.number
@@ -317,88 +582,365 @@ impl Inner {
         let job_name = item.job.name.clone();
         let number = item.number;
 
-        {
+        let (cancel_rx, branch, commit, parameters) = {
             let mut builds = self.builds.lock().expect("builds lock poisoned");
-            if let Some(record) = builds
+            let Some(record) = builds
                 .get_mut(&job_name)
                 .and_then(|map| map.get_mut(&number))
-            {
-                record.mark_running();
-                if let Err(error) = self.store.save_build(record) {
-                    eprintln!(
-                        "rustkins: could not persist running build {job_name}#{number}: {error}"
-                    );
-                }
+            else {
+                return;
+            };
+            // A build cancelled while queued must not start.
+            if record.status != BuildStatus::Queued {
+                return;
             }
-        }
+            record.mark_running();
+            let branch = record.branch.clone();
+            let commit = record.commit.clone();
+            let parameters = record.parameters.clone();
+            if let Err(error) = self.store.save_build(record) {
+                eprintln!("rustkins: could not persist running build {job_name}#{number}: {error}");
+            }
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            self.cancellations
+                .lock()
+                .expect("cancellations lock poisoned")
+                .insert((job_name.clone(), number), cancel_tx);
+            (cancel_rx, branch, commit, parameters)
+        };
 
         let log_path = match self.store.create_log_file(&job_name, number) {
             Ok(path) => path,
             Err(error) => {
+                self.cancellations
+                    .lock()
+                    .expect("cancellations lock poisoned")
+                    .remove(&(job_name.clone(), number));
                 self.finish_build(
                     &job_name,
                     number,
-                    false,
+                    BuildStatus::Failed,
                     Some(format!("could not create log file: {error}")),
                 );
                 return;
             }
         };
 
+        let mut env = item.job.pipeline.env.clone();
+        if !item.job.pipeline.secrets.is_empty() {
+            match SecretStore::new(self.store.root()).resolve(&item.job.pipeline.secrets) {
+                Ok(values) => env.extend(values),
+                Err(error) => {
+                    self.cancellations
+                        .lock()
+                        .expect("cancellations lock poisoned")
+                        .remove(&(job_name.clone(), number));
+                    append_log_line(
+                        &self.store,
+                        &job_name,
+                        number,
+                        &format!("ERROR: {error}"),
+                        self.max_log_bytes,
+                    );
+                    append_log_line(
+                        &self.store,
+                        &job_name,
+                        number,
+                        "Finished: FAILURE",
+                        self.max_log_bytes,
+                    );
+                    self.finish_build(
+                        &job_name,
+                        number,
+                        BuildStatus::Failed,
+                        Some(error.to_string()),
+                    );
+                    return;
+                }
+            }
+        }
+        let workspace = self.store.workspace_path(&job_name, number);
         let context = RunContext {
             job: job_name.clone(),
             build_number: number,
-            workspace: self.store.workspace_path(&job_name, number),
+            workspace: workspace.clone(),
             log_path,
+            branch,
+            commit,
+            parameters,
+            max_log_bytes: self.max_log_bytes,
+            env,
         };
 
-        match run_pipeline(&item.job.pipeline, &context).await {
-            Ok(()) => self.finish_build(&job_name, number, true, None),
-            Err(message) => self.finish_build(&job_name, number, false, Some(message)),
+        let outcome = run_pipeline_cancellable(&item.job.pipeline, &context, Some(cancel_rx)).await;
+        self.cancellations
+            .lock()
+            .expect("cancellations lock poisoned")
+            .remove(&(job_name.clone(), number));
+
+        if !matches!(outcome, Err(RunFailure::Cancelled)) && !item.job.pipeline.artifacts.is_empty()
+        {
+            self.archive_artifacts(&job_name, number, &workspace, &item.job.pipeline.artifacts);
+        }
+
+        match outcome {
+            Ok(()) => self.finish_build(&job_name, number, BuildStatus::Success, None),
+            Err(RunFailure::Cancelled) => self.finish_build(
+                &job_name,
+                number,
+                BuildStatus::Cancelled,
+                Some("cancelled by user".to_owned()),
+            ),
+            Err(RunFailure::Failed(message)) => {
+                self.finish_build(&job_name, number, BuildStatus::Failed, Some(message))
+            }
         }
     }
 
-    fn finish_build(&self, job: &str, number: u64, success: bool, error: Option<String>) {
-        let mut builds = self.builds.lock().expect("builds lock poisoned");
-        if let Some(record) = builds.get_mut(job).and_then(|map| map.get_mut(&number)) {
-            record.mark_finished(success, error);
-            if let Err(persist_error) = self.store.save_build(record) {
-                eprintln!("rustkins: could not persist build {job}#{number}: {persist_error}");
+    fn finish_build(&self, job: &str, number: u64, status: BuildStatus, error: Option<String>) {
+        let should_prune = {
+            let mut builds = self.builds.lock().expect("builds lock poisoned");
+            match builds.get_mut(job).and_then(|map| map.get_mut(&number)) {
+                Some(record) => {
+                    // A user cancel already updated and saved the record; keep it.
+                    if record.status != BuildStatus::Cancelled {
+                        match status {
+                            BuildStatus::Success => record.mark_finished(true, None),
+                            BuildStatus::Failed => record.mark_finished(false, error),
+                            BuildStatus::Cancelled => record.mark_cancelled(error),
+                            BuildStatus::Queued | BuildStatus::Running => return,
+                        }
+                        if let Err(persist_error) = self.store.save_build(record) {
+                            eprintln!(
+                                "rustkins: could not persist build {job}#{number}: {persist_error}"
+                            );
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if should_prune {
+            self.prune_builds(job);
+        }
+    }
+
+    fn archive_artifacts(
+        &self,
+        job: &str,
+        number: u64,
+        workspace: &std::path::Path,
+        paths: &[String],
+    ) {
+        for path in paths {
+            if !workspace.join(path).exists() {
+                append_log_line(
+                    &self.store,
+                    job,
+                    number,
+                    &format!("WARN: artifact not found: {path}"),
+                    self.max_log_bytes,
+                );
+            }
+        }
+        if let Err(error) = self.store.archive_artifacts(job, number, workspace, paths) {
+            append_log_line(
+                &self.store,
+                job,
+                number,
+                &format!("WARN: could not archive artifacts: {error}"),
+                self.max_log_bytes,
+            );
+        }
+    }
+
+    /// Remove the oldest finished builds above the retention limit.
+    fn prune_builds(&self, job: &str) {
+        let Some(keep) = self.keep_builds else {
+            return;
+        };
+        let candidates = {
+            let builds = self.builds.lock().expect("builds lock poisoned");
+            let Some(map) = builds.get(job) else {
+                return;
+            };
+            let cancellations = self
+                .cancellations
+                .lock()
+                .expect("cancellations lock poisoned");
+            let finished: Vec<u64> = map
+                .values()
+                .filter(|build| {
+                    build.status.is_finished()
+                        && !cancellations.contains_key(&(job.to_owned(), build.number))
+                })
+                .map(|build| build.number)
+                .collect();
+            if finished.len() <= keep {
+                return;
+            }
+            finished[..finished.len() - keep].to_vec()
+        };
+        for number in candidates {
+            match self.store.delete_build(job, number) {
+                Ok(()) => {
+                    let mut builds = self.builds.lock().expect("builds lock poisoned");
+                    if let Some(map) = builds.get_mut(job) {
+                        map.remove(&number);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("rustkins: could not prune build {job}#{number}: {error}");
+                }
             }
         }
     }
 }
 
-async fn worker_loop(
-    inner: Arc<Inner>,
-    queue_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<QueuedBuild>>>,
-) {
-    loop {
-        let next = {
-            let mut receiver = queue_rx.lock().await;
-            receiver.recv().await
-        };
-        match next {
-            Some(item) => inner.execute_build(item).await,
-            None => break,
+impl Inner {
+    /// Wait for the next queued build whose job is below its concurrency limit.
+    async fn next_queued(&self) -> Option<QueuedBuild> {
+        loop {
+            let notified = self.queue_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let selected = {
+                let mut scheduler = self.scheduler.lock().expect("scheduler lock poisoned");
+                if self.closed.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let position = {
+                    let running = &scheduler.running;
+                    scheduler.queue.iter().position(|item| {
+                        item.job.max_concurrent.is_none_or(|limit| {
+                            running.get(&item.job.name).copied().unwrap_or(0) < limit
+                        })
+                    })
+                };
+                position.map(|index| {
+                    let item = scheduler.queue.remove(index).expect("queue index exists");
+                    *scheduler.running.entry(item.job.name.clone()).or_insert(0) += 1;
+                    item
+                })
+            };
+
+            if selected.is_some() {
+                return selected;
+            }
+            notified.await;
         }
+    }
+
+    fn release_slot(&self, job: &str) {
+        {
+            let mut scheduler = self.scheduler.lock().expect("scheduler lock poisoned");
+            if let Some(count) = scheduler.running.get_mut(job) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    scheduler.running.remove(job);
+                }
+            }
+        }
+        self.queue_notify.notify_waiters();
     }
 }
 
-fn append_log_note(store: &Store, build: &BuildRecord, note: &str) -> Result<()> {
+async fn worker_loop(inner: Arc<Inner>) {
+    while let Some(item) = inner.next_queued().await {
+        let job_name = item.job.name.clone();
+        inner.execute_build(item).await;
+        inner.release_slot(&job_name);
+    }
+}
+
+/// Fill defaults, check required values and reject unknown parameter names.
+fn resolve_parameters(
+    definitions: &[ParameterDef],
+    supplied: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    for name in supplied.keys() {
+        if !definitions
+            .iter()
+            .any(|definition| definition.name == *name)
+        {
+            return Err(RustkinsError::Validation(format!(
+                "unknown parameter '{name}'"
+            )));
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for definition in definitions {
+        let value = supplied
+            .get(&definition.name)
+            .cloned()
+            .or_else(|| definition.default.clone());
+        match value {
+            Some(value) if !value.trim().is_empty() => {
+                resolved.insert(definition.name.clone(), value);
+            }
+            _ if definition.required => {
+                return Err(RustkinsError::Validation(format!(
+                    "missing required parameter '{}'",
+                    definition.name
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(resolved)
+}
+
+fn append_log_bytes(
+    store: &Store,
+    job: &str,
+    number: u64,
+    data: &[u8],
+    max_log_bytes: u64,
+) -> Result<()> {
     use std::io::Write as _;
 
-    let path = store.log_path(&build.job, build.number);
+    let path = store.log_path(job, number);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let existing = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let remaining = max_log_bytes.saturating_sub(existing) as usize;
+    if remaining == 0 || data.is_empty() {
+        return Ok(());
+    }
+    let take = data.len().min(remaining);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "{note}")?;
-    writeln!(file, "Finished: FAILURE")?;
+    file.write_all(&data[..take])?;
     Ok(())
+}
+
+fn append_log_line(store: &Store, job: &str, number: u64, line: &str, max_log_bytes: u64) {
+    let text = format!("{line}\n");
+    if let Err(error) = append_log_bytes(store, job, number, text.as_bytes(), max_log_bytes) {
+        eprintln!("rustkins: could not append log line for {job}#{number}: {error}");
+    }
+}
+
+fn append_log_note(
+    store: &Store,
+    build: &BuildRecord,
+    note: &str,
+    finished: &str,
+    max_log_bytes: u64,
+) -> Result<()> {
+    let text = format!("{note}\n{finished}\n");
+    append_log_bytes(
+        store,
+        &build.job,
+        build.number,
+        text.as_bytes(),
+        max_log_bytes,
+    )
 }
 
 #[cfg(test)]
@@ -419,10 +961,19 @@ mod tests {
                         .map(|command| Step {
                             name: None,
                             sh: (*command).to_owned(),
+                            git: None,
+                            timeout_secs: None,
+                            retries: 0,
+                            when: None,
                         })
                         .collect(),
+                    parallel: Vec::new(),
                 })
                 .collect(),
+            artifacts: Vec::new(),
+            env: Default::default(),
+            secrets: Vec::new(),
+            post: Default::default(),
         }
     }
 
@@ -431,6 +982,8 @@ mod tests {
             name: name.to_owned(),
             description: None,
             pipeline: pipeline(stages),
+            max_concurrent: None,
+            parameters: Vec::new(),
         }
     }
 
@@ -490,7 +1043,15 @@ mod tests {
         let empty = controller.create_job(NewJob {
             name: "empty".to_owned(),
             description: None,
-            pipeline: Pipeline { stages: vec![] },
+            pipeline: Pipeline {
+                stages: vec![],
+                artifacts: Vec::new(),
+                env: Default::default(),
+                secrets: Vec::new(),
+                post: Default::default(),
+            },
+            max_concurrent: None,
+            parameters: Vec::new(),
         });
         assert!(matches!(empty, Err(RustkinsError::Validation(_))));
 

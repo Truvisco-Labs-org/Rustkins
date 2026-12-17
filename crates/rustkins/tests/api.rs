@@ -87,6 +87,8 @@ async fn job_crud_lifecycle_works() {
         name: "demo".to_owned(),
         description: Some("Demo pipeline".to_owned()),
         pipeline: sample_pipeline(&[("Build", &["echo hello"]), ("Test", &["echo test"])]),
+        max_concurrent: None,
+        parameters: Vec::new(),
     };
 
     let created = create_job(&server, &job_input).await;
@@ -187,7 +189,15 @@ async fn invalid_jobs_are_rejected_with_400() {
     let empty_pipeline = NewJob {
         name: "empty".to_owned(),
         description: None,
-        pipeline: Pipeline { stages: vec![] },
+        pipeline: Pipeline {
+            stages: vec![],
+            artifacts: Vec::new(),
+            env: Default::default(),
+            secrets: Vec::new(),
+            post: Default::default(),
+        },
+        max_concurrent: None,
+        parameters: Vec::new(),
     };
     let response = server
         .client
@@ -666,4 +676,164 @@ async fn log_can_be_polled_while_multibyte_output_is_written() {
     );
     let final_log = fetch_log(&server, "utf8", 1).await;
     assert!(final_log.contains("héllo € 39"), "{final_log}");
+}
+
+#[tokio::test]
+async fn stop_running_build_cancels_it_and_frees_the_executor() {
+    let server = TestServer::start(1).await;
+    create_job(
+        &server,
+        &sample_job("long", &[("Work", &["sleep 30; echo done"])]),
+    )
+    .await;
+    create_job(
+        &server,
+        &sample_job("quick", &[("Work", &["echo quick-done"])]),
+    )
+    .await;
+
+    trigger(&server, "long").await;
+    wait_for_running(&server.client, &server.base_url(), "long", 1).await;
+
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/long/builds/1/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cancelled: BuildRecord = response.json().await.unwrap();
+    assert_eq!(cancelled.status, BuildStatus::Cancelled);
+    assert_eq!(cancelled.error.as_deref(), Some("cancelled by user"));
+
+    // The executor must become free and run the next build.
+    trigger(&server, "quick").await;
+    let quick = wait_for_finished(&server.client, &server.base_url(), "quick", 1).await;
+    assert_eq!(quick.status, BuildStatus::Success);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let log = fetch_log(&server, "long", 1).await;
+        if log.contains("Finished: CANCELLED") && log.contains("Build cancelled") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled log was incomplete: {log}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/long/builds/1/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_json_error(response).await;
+}
+
+#[tokio::test]
+async fn stop_queued_build_cancels_it_before_it_starts() {
+    let server = TestServer::start(1).await;
+    create_job(
+        &server,
+        &sample_job("slow", &[("Work", &["sleep 0.8; echo slow-done"])]),
+    )
+    .await;
+    create_job(
+        &server,
+        &sample_job("waiting", &[("Work", &["echo ran-waiting"])]),
+    )
+    .await;
+
+    trigger(&server, "slow").await;
+    wait_for_running(&server.client, &server.base_url(), "slow", 1).await;
+    trigger(&server, "waiting").await;
+
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/waiting/builds/1/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cancelled: BuildRecord = response.json().await.unwrap();
+    assert_eq!(cancelled.status, BuildStatus::Cancelled);
+
+    let slow = wait_for_finished(&server.client, &server.base_url(), "slow", 1).await;
+    assert_eq!(slow.status, BuildStatus::Success);
+
+    let waiting = fetch_build(&server.client, &server.base_url(), "waiting", 1).await;
+    assert_eq!(waiting.status, BuildStatus::Cancelled);
+    let log = fetch_log(&server, "waiting", 1).await;
+    assert!(log.contains("before the build started"), "{log}");
+    assert!(log.contains("Finished: CANCELLED"), "{log}");
+    assert!(!log.contains("ran-waiting"), "{log}");
+}
+
+#[tokio::test]
+async fn stop_rejects_missing_and_finished_builds() {
+    let server = TestServer::start(1).await;
+    create_job(&server, &sample_job("demo", &[("Build", &["echo hi"])])).await;
+    trigger(&server, "demo").await;
+    let finished = wait_for_finished(&server.client, &server.base_url(), "demo", 1).await;
+    assert_eq!(finished.status, BuildStatus::Success);
+
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/demo/builds/1/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_json_error(response).await;
+
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/demo/builds/99/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/nope/builds/1/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn step_timeout_fails_the_build() {
+    let server = TestServer::start(1).await;
+    let yaml =
+        "stages:\n  - name: Slow\n    steps:\n      - sh: sleep 30\n        timeout_secs: 1\n";
+    let response = server
+        .client
+        .post(server.endpoint("/api/jobs/yaml?name=slow-job"))
+        .header("content-type", "application/yaml")
+        .body(yaml)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let started = tokio::time::Instant::now();
+    trigger(&server, "slow-job").await;
+    let finished = wait_for_finished(&server.client, &server.base_url(), "slow-job", 1).await;
+    assert_eq!(finished.status, BuildStatus::Failed);
+    let error = finished.error.as_deref().expect("timeout error");
+    assert!(error.contains("timed out after 1 seconds"), "{error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "timeout took too long: {:?}",
+        started.elapsed()
+    );
+    let log = fetch_log(&server, "slow-job", 1).await;
+    assert!(log.contains("timed out after 1 seconds"), "{log}");
+    assert!(log.contains("Finished: FAILURE"), "{log}");
 }

@@ -1,0 +1,22 @@
+[Unit]
+Description=Rustkins CI server
+After=network.target
+
+[Service]
+Type=simple
+User=rustkins
+Group=rustkins
+WorkingDirectory=/var/lib/rustkins
+EnvironmentFile=-/etc/rustkins/google.env
+ExecStart=/usr/local/bin/rustkins serve --config /etc/rustkins/config.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/rustkins
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

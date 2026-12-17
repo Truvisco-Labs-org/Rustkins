@@ -7,6 +7,7 @@
 //! builds/<job>/<number>.json
 //! logs/<job>/<number>.log
 //! workspaces/<job>/<number>/
+//! artifacts/<job>/<number>/
 //! ```
 
 use std::fs;
@@ -14,8 +15,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::error::Result;
-use crate::model::{BuildRecord, Job};
+use crate::error::{Result, RustkinsError};
+use crate::model::{ArtifactInfo, BuildRecord, Job};
+use crate::pipeline::validate_artifact_path;
 
 /// File system backed store. Writes are atomic (write to a temp file, then rename).
 #[derive(Debug, Clone)]
@@ -31,6 +33,7 @@ impl Store {
         fs::create_dir_all(root.join("builds"))?;
         fs::create_dir_all(root.join("logs"))?;
         fs::create_dir_all(root.join("workspaces"))?;
+        fs::create_dir_all(root.join("artifacts"))?;
         Ok(Self { root })
     }
 
@@ -70,6 +73,14 @@ impl Store {
             .join(number.to_string())
     }
 
+    /// Directory holding the artifacts of a build.
+    pub fn artifacts_dir(&self, job: &str, number: u64) -> PathBuf {
+        self.root
+            .join("artifacts")
+            .join(job)
+            .join(number.to_string())
+    }
+
     /// Save a job definition.
     pub fn save_job(&self, job: &Job) -> Result<()> {
         write_json_atomic(&self.job_path(&job.name), job)
@@ -85,6 +96,7 @@ impl Store {
             self.builds_dir(job),
             self.root.join("logs").join(job),
             self.root.join("workspaces").join(job),
+            self.root.join("artifacts").join(job),
         ] {
             if dir.exists() {
                 fs::remove_dir_all(dir)?;
@@ -146,10 +158,126 @@ impl Store {
     pub fn read_log(&self, job: &str, number: u64) -> Result<String> {
         Ok(fs::read_to_string(self.log_path(job, number))?)
     }
+
+    /// Remove a build record, log, workspace and artifacts.
+    pub fn delete_build(&self, job: &str, number: u64) -> Result<()> {
+        for file in [self.build_path(job, number), self.log_path(job, number)] {
+            if file.exists() {
+                fs::remove_file(file)?;
+            }
+        }
+        for dir in [
+            self.workspace_path(job, number),
+            self.artifacts_dir(job, number),
+        ] {
+            if dir.exists() {
+                fs::remove_dir_all(dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy declared artifact paths from `workspace` into the build artifact directory.
+    pub fn archive_artifacts(
+        &self,
+        job: &str,
+        number: u64,
+        workspace: &Path,
+        paths: &[String],
+    ) -> Result<()> {
+        let dest_root = self.artifacts_dir(job, number);
+        if dest_root.exists() {
+            fs::remove_dir_all(&dest_root)?;
+        }
+        for raw in paths {
+            validate_artifact_path(raw)?;
+            let source = workspace.join(raw);
+            if !source.exists() {
+                continue;
+            }
+            copy_artifact(&source, &dest_root.join(raw))?;
+        }
+        Ok(())
+    }
+
+    /// List archived artifact files of a build.
+    pub fn list_artifacts(&self, job: &str, number: u64) -> Result<Vec<ArtifactInfo>> {
+        let root = self.artifacts_dir(job, number);
+        let mut files = Vec::new();
+        collect_artifacts(&root, &root, &mut files)?;
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(files)
+    }
+
+    /// Read one archived artifact file. Returns `None` when the file does not exist.
+    pub fn read_artifact(&self, job: &str, number: u64, relative: &str) -> Result<Option<Vec<u8>>> {
+        validate_artifact_path(relative)?;
+        let candidate = self.artifacts_dir(job, number).join(relative);
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.is_file() => match fs::read(&candidate) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(RustkinsError::Io(error)),
+            },
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(RustkinsError::Io(error)),
+        }
+    }
+}
+
+fn copy_artifact(source: &Path, dest: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_artifact(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+    } else if metadata.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, dest)?;
+    }
+    Ok(())
+}
+
+fn collect_artifacts(root: &Path, dir: &Path, files: &mut Vec<ArtifactInfo>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(RustkinsError::Io(error)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_artifacts(root, &path, files)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push(ArtifactInfo {
+                path: relative,
+                size: metadata.len(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Write JSON to a temp file next to `path`, then rename it into place.
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -176,8 +304,17 @@ mod tests {
                     steps: vec![Step {
                         name: None,
                         sh: "echo hi".to_owned(),
+                        git: None,
+                        timeout_secs: None,
+                        retries: 0,
+                        when: None,
                     }],
+                    parallel: Vec::new(),
                 }],
+                artifacts: Vec::new(),
+                env: Default::default(),
+                secrets: Vec::new(),
+                post: Default::default(),
             },
         )
         .unwrap()

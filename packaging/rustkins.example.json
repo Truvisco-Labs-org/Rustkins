@@ -1,0 +1,12 @@
+{
+  "data_dir": "/var/lib/rustkins",
+  "host": "127.0.0.1",
+  "port": 18021,
+  "executors": 2,
+  "allow_anonymous": false,
+  "keep_builds": 20,
+  "max_log_bytes": 10485760,
+  "google_client_id": "",
+  "google_client_secret": "",
+  "google_redirect_url": ""
+}

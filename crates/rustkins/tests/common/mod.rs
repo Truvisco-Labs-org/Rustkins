@@ -19,10 +19,13 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start(executors: usize) -> Self {
+        Self::start_with(executors, |config| config).await
+    }
+
+    pub async fn start_with(executors: usize, configure: impl FnOnce(Config) -> Config) -> Self {
         let tmp = tempfile::tempdir().expect("create temp dir");
-        let server = spawn_server(Config::new(tmp.path()).with_executors(executors))
-            .await
-            .expect("start Rustkins server");
+        let config = configure(Config::new(tmp.path()).with_executors(executors));
+        let server = spawn_server(config).await.expect("start Rustkins server");
         Self {
             tmp: Some(tmp),
             server: Some(server),
@@ -74,10 +77,19 @@ pub fn sample_pipeline(stages: &[(&str, &[&str])]) -> Pipeline {
                     .map(|command| Step {
                         name: None,
                         sh: (*command).to_owned(),
+                        git: None,
+                        timeout_secs: None,
+                        retries: 0,
+                        when: None,
                     })
                     .collect(),
+                parallel: Vec::new(),
             })
             .collect(),
+        artifacts: Vec::new(),
+        env: Default::default(),
+        secrets: Vec::new(),
+        post: Default::default(),
     }
 }
 
@@ -86,6 +98,8 @@ pub fn sample_job(name: &str, stages: &[(&str, &[&str])]) -> NewJob {
         name: name.to_owned(),
         description: None,
         pipeline: sample_pipeline(stages),
+        max_concurrent: None,
+        parameters: Vec::new(),
     }
 }
 
@@ -104,17 +118,32 @@ pub fn pipeline_from_stage_rows(rows: &[Vec<String>]) -> Pipeline {
             Some(stage) => stage.steps.push(Step {
                 name: None,
                 sh: command.clone(),
+                git: None,
+                timeout_secs: None,
+                retries: 0,
+                when: None,
             }),
             None => stages.push(Stage {
                 name: stage_name.clone(),
                 steps: vec![Step {
                     name: None,
                     sh: command.clone(),
+                    git: None,
+                    timeout_secs: None,
+                    retries: 0,
+                    when: None,
                 }],
+                parallel: Vec::new(),
             }),
         }
     }
-    Pipeline { stages }
+    Pipeline {
+        stages,
+        artifacts: Vec::new(),
+        env: Default::default(),
+        secrets: Vec::new(),
+        post: Default::default(),
+    }
 }
 
 /// Build a single-stage pipeline from Gherkin table rows shaped `[command]`.
@@ -128,6 +157,10 @@ pub fn pipeline_from_command_rows(stage_name: &str, rows: &[Vec<String>]) -> Pip
             Step {
                 name: None,
                 sh: row[0].clone(),
+                git: None,
+                timeout_secs: None,
+                retries: 0,
+                when: None,
             }
         })
         .collect();
@@ -135,7 +168,12 @@ pub fn pipeline_from_command_rows(stage_name: &str, rows: &[Vec<String>]) -> Pip
         stages: vec![Stage {
             name: stage_name.to_owned(),
             steps,
+            parallel: Vec::new(),
         }],
+        artifacts: Vec::new(),
+        env: Default::default(),
+        secrets: Vec::new(),
+        post: Default::default(),
     }
 }
 

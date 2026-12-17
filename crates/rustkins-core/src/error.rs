@@ -17,6 +17,27 @@ pub enum RustkinsError {
     #[error("job '{0}' has active builds and cannot be deleted")]
     JobHasActiveBuilds(String),
 
+    #[error("build {number} for job '{job}' is not active")]
+    BuildNotActive { job: String, number: u64 },
+
+    #[error("token '{0}' already exists")]
+    TokenExists(String),
+
+    #[error(
+        "refusing to listen on a non-local address without authentication; create an API token with 'rustkins token create', configure Google OAuth, or pass --allow-anonymous"
+    )]
+    AuthRequired,
+
+    #[error("secret '{0}' not found")]
+    SecretNotFound(String),
+
+    #[error("artifact '{path}' not found for build {number} of job '{job}'")]
+    ArtifactNotFound {
+        job: String,
+        number: u64,
+        path: String,
+    },
+
     #[error("{0}")]
     Validation(String),
 
