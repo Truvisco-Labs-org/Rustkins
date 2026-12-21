@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::percent_encode;
 
-/// The only Google account allowed to sign in through Google OAuth.
+/// Default Google account allowed to sign in through Google OAuth.
 pub const ALLOWED_GOOGLE_EMAIL: &str = "mauriciootta@gmail.com";
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -24,6 +24,7 @@ pub struct GoogleOAuthConfig {
     client_id: String,
     client_secret: String,
     redirect_url: String,
+    allowed_email: String,
     auth_url: String,
     token_url: String,
     userinfo_url: String,
@@ -35,6 +36,7 @@ impl std::fmt::Debug for GoogleOAuthConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"<redacted>")
             .field("redirect_url", &self.redirect_url)
+            .field("allowed_email", &self.allowed_email)
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
             .field("userinfo_url", &self.userinfo_url)
@@ -59,6 +61,7 @@ impl GoogleOAuthConfig {
             client_id,
             client_secret,
             redirect_url,
+            allowed_email: ALLOWED_GOOGLE_EMAIL.to_owned(),
             auth_url: GOOGLE_AUTH_URL.to_owned(),
             token_url: GOOGLE_TOKEN_URL.to_owned(),
             userinfo_url: GOOGLE_USERINFO_URL.to_owned(),
@@ -94,6 +97,19 @@ impl GoogleOAuthConfig {
         &self.redirect_url
     }
 
+    /// Restrict Google sign-in to a different verified email address.
+    pub fn with_allowed_email(mut self, email: impl Into<String>) -> Result<Self, String> {
+        let email = email.into();
+        validate_allowed_email(&email)?;
+        self.allowed_email = email;
+        Ok(self)
+    }
+
+    /// The only Google account email allowed to sign in.
+    pub fn allowed_email(&self) -> &str {
+        &self.allowed_email
+    }
+
     /// True when the configured callback URL uses HTTPS.
     pub(crate) fn redirect_uses_https(&self) -> bool {
         self.redirect_url.starts_with("https://")
@@ -111,6 +127,24 @@ fn validate_credential(label: &str, value: &str) -> Result<(), String> {
         return Err(format!(
             "{label} must not contain spaces or control characters"
         ));
+    }
+    Ok(())
+}
+
+fn validate_allowed_email(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("google allowed email must not be empty".to_owned());
+    }
+    if value.bytes().any(|byte| {
+        byte.is_ascii_control() || byte.is_ascii_whitespace()
+    }) {
+        return Err("google allowed email must not contain spaces or control characters".to_owned());
+    }
+    let Some((local, domain)) = value.split_once('@') else {
+        return Err("google allowed email must be an email address".to_owned());
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return Err("google allowed email must be an email address".to_owned());
     }
     Ok(())
 }
@@ -258,14 +292,14 @@ pub(crate) async fn verify_google_account(
         .get("email_verified")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    if !google_email_allowed(email, verified) {
+    if !google_email_allowed(email, verified, config.allowed_email()) {
         return Err(GoogleAuthError::NotAllowed);
     }
     Ok(())
 }
 
-fn google_email_allowed(email: &str, verified: bool) -> bool {
-    verified && email.eq_ignore_ascii_case(ALLOWED_GOOGLE_EMAIL)
+fn google_email_allowed(email: &str, verified: bool, allowed_email: &str) -> bool {
+    verified && email.eq_ignore_ascii_case(allowed_email)
 }
 
 pub(crate) fn build_google_authorize_url(
@@ -337,13 +371,42 @@ mod tests {
 
     #[test]
     fn only_verified_allowlisted_email_is_allowed() {
-        assert!(google_email_allowed("mauriciootta@gmail.com", true));
-        assert!(google_email_allowed("MAURICIOOTTA@GMAIL.COM", true));
-        assert!(!google_email_allowed("mauriciootta@gmail.com", false));
-        assert!(!google_email_allowed("mauriciootta+test@gmail.com", true));
-        assert!(!google_email_allowed("mauriciootta@googlemail.com", true));
-        assert!(!google_email_allowed("attacker@gmail.com", true));
-        assert!(!google_email_allowed(" mauriciootta@gmail.com", true));
+        assert!(google_email_allowed("mauriciootta@gmail.com", true, ALLOWED_GOOGLE_EMAIL));
+        assert!(google_email_allowed("MAURICIOOTTA@GMAIL.COM", true, ALLOWED_GOOGLE_EMAIL));
+        assert!(!google_email_allowed("mauriciootta@gmail.com", false, ALLOWED_GOOGLE_EMAIL));
+        assert!(!google_email_allowed("mauriciootta+test@gmail.com", true, ALLOWED_GOOGLE_EMAIL));
+        assert!(!google_email_allowed("mauriciootta@googlemail.com", true, ALLOWED_GOOGLE_EMAIL));
+        assert!(!google_email_allowed("attacker@gmail.com", true, ALLOWED_GOOGLE_EMAIL));
+        assert!(!google_email_allowed(" mauriciootta@gmail.com", true, ALLOWED_GOOGLE_EMAIL));
+    }
+
+    #[test]
+    fn allowed_email_can_be_overridden_and_is_validated() {
+        let config = GoogleOAuthConfig::new(
+            "client-id",
+            "client-secret",
+            "https://x.test/auth/google/callback",
+        )
+        .unwrap()
+        .with_allowed_email("mauricio@portnumber53.com")
+        .unwrap();
+        assert_eq!(config.allowed_email(), "mauricio@portnumber53.com");
+        assert!(google_email_allowed("mauricio@portnumber53.com", true, config.allowed_email()));
+        assert!(google_email_allowed("MAURICIO@PORTNUMBER53.COM", true, config.allowed_email()));
+        assert!(!google_email_allowed(ALLOWED_GOOGLE_EMAIL, true, config.allowed_email()));
+        assert!(!google_email_allowed("mauricio@portnumber53.com", false, config.allowed_email()));
+
+        for bad in ["", "   ", "mauricio", "@portnumber53.com", "mauricio@", "a@b@c.com", "a b@c.com"] {
+            let error = GoogleOAuthConfig::new(
+                "client-id",
+                "client-secret",
+                "https://x.test/auth/google/callback",
+            )
+            .unwrap()
+            .with_allowed_email(bad)
+            .unwrap_err();
+            assert!(error.contains("google allowed email"), "{bad}: {error}");
+        }
     }
 
     #[test]

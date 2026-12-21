@@ -61,6 +61,9 @@ enum Command {
         /// Google OAuth callback URL ending in /auth/google/callback
         #[arg(long)]
         google_redirect_url: Option<String>,
+        /// Google account email allowed to sign in (default mauriciootta@gmail.com)
+        #[arg(long)]
+        google_allowed_email: Option<String>,
     },
     /// Manage API tokens in a data directory
     Token {
@@ -229,6 +232,8 @@ struct FileConfig {
     google_client_secret: Option<String>,
     #[serde(default)]
     google_redirect_url: Option<String>,
+    #[serde(default)]
+    google_allowed_email: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -243,6 +248,7 @@ struct CliOverrides {
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
     google_redirect_url: Option<String>,
+    google_allowed_email: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -274,15 +280,22 @@ fn resolve_google_oauth(
     client_id: Option<String>,
     client_secret: Option<String>,
     redirect_url: Option<String>,
+    allowed_email: Option<String>,
 ) -> Result<Option<GoogleOAuthConfig>, String> {
     let client_id = nonempty(client_id);
     let client_secret = nonempty(client_secret);
     let redirect_url = nonempty(redirect_url);
-    match (client_id, client_secret, redirect_url) {
-        (None, None, None) => Ok(None),
-        (Some(client_id), Some(client_secret), Some(redirect_url)) => Ok(Some(
-            GoogleOAuthConfig::new(client_id, client_secret, redirect_url)?,
-        )),
+    let allowed_email = nonempty(allowed_email);
+    match (client_id, client_secret, redirect_url, allowed_email) {
+        (None, None, None, None) => Ok(None),
+        (Some(client_id), Some(client_secret), Some(redirect_url), allowed_email) => {
+            let config = GoogleOAuthConfig::new(client_id, client_secret, redirect_url)?;
+            let config = match allowed_email {
+                Some(email) => config.with_allowed_email(email)?,
+                None => config,
+            };
+            Ok(Some(config))
+        }
         _ => Err(
             "Google OAuth needs --google-client-id, --google-client-secret and --google-redirect-url"
                 .to_owned(),
@@ -315,6 +328,7 @@ fn resolve_settings(file: FileConfig, cli: CliOverrides) -> Result<ServeSettings
             cli.google_client_id.or(file.google_client_id),
             cli.google_client_secret.or(file.google_client_secret),
             cli.google_redirect_url.or(file.google_redirect_url),
+            cli.google_allowed_email.or(file.google_allowed_email),
         )?,
     };
     if settings.executors == 0 {
@@ -345,6 +359,9 @@ fn fill_google_from_env(file: &mut FileConfig) {
     if nonempty(file.google_redirect_url.clone()).is_none() {
         file.google_redirect_url = google_env("RUSTKINS_GOOGLE_REDIRECT_URL");
     }
+    if nonempty(file.google_allowed_email.clone()).is_none() {
+        file.google_allowed_email = google_env("RUSTKINS_GOOGLE_ALLOWED_EMAIL");
+    }
 }
 
 #[tokio::main]
@@ -363,6 +380,7 @@ async fn main() {
             google_client_id,
             google_client_secret,
             google_redirect_url,
+            google_allowed_email,
         } => {
             let mut file = match config_path {
                 Some(path) => match load_file_config(&path) {
@@ -388,6 +406,7 @@ async fn main() {
                     google_client_id,
                     google_client_secret,
                     google_redirect_url,
+                    google_allowed_email,
                 },
             ) {
                 Ok(settings) => settings,
@@ -705,6 +724,7 @@ mod tests {
             google_client_id: Some("file-client-id".to_owned()),
             google_client_secret: Some("file-client-secret".to_owned()),
             google_redirect_url: Some("https://ci.example.test/auth/google/callback".to_owned()),
+            google_allowed_email: Some("mauricio@portnumber53.com".to_owned()),
         }
     }
 
@@ -723,6 +743,7 @@ mod tests {
                 google_client_id: None,
                 google_client_secret: None,
                 google_redirect_url: None,
+                google_allowed_email: None,
             },
         )
         .unwrap();
@@ -735,6 +756,7 @@ mod tests {
         assert_eq!(settings.max_log_bytes, 99);
         let google = settings.google.expect("google config from file");
         assert_eq!(google.client_id(), "file-client-id");
+        assert_eq!(google.allowed_email(), "mauricio@portnumber53.com");
         let debug = format!("{google:?}");
         assert!(!debug.contains("file-client-secret"));
     }
@@ -834,5 +856,34 @@ mod tests {
         let debug = format!("{google:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("cli-secret"));
+    }
+
+    #[test]
+    fn google_allowed_email_requires_oauth_credentials_and_accepts_override() {
+        let only_email = FileConfig {
+            google_allowed_email: Some("mauricio@portnumber53.com".to_owned()),
+            ..Default::default()
+        };
+        assert!(resolve_settings(only_email, CliOverrides::default()).is_err());
+
+        let file = FileConfig {
+            google_client_id: Some("client-id".to_owned()),
+            google_client_secret: Some("client-secret".to_owned()),
+            google_redirect_url: Some("https://ci.example/auth/google/callback".to_owned()),
+            google_allowed_email: Some("bad email".to_owned()),
+            ..Default::default()
+        };
+        assert!(resolve_settings(file, CliOverrides::default()).is_err());
+
+        let cli = CliOverrides {
+            google_client_id: Some("client-id".to_owned()),
+            google_client_secret: Some("client-secret".to_owned()),
+            google_redirect_url: Some("https://ci.example/auth/google/callback".to_owned()),
+            google_allowed_email: Some("mauricio@portnumber53.com".to_owned()),
+            ..Default::default()
+        };
+        let settings = resolve_settings(FileConfig::default(), cli).unwrap();
+        let google = settings.google.expect("google config");
+        assert_eq!(google.allowed_email(), "mauricio@portnumber53.com");
     }
 }

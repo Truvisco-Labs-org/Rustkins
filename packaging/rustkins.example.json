@@ -8,5 +8,6 @@
   "max_log_bytes": 10485760,
   "google_client_id": "",
   "google_client_secret": "",
-  "google_redirect_url": ""
+  "google_redirect_url": "",
+  "google_allowed_email": ""
 }

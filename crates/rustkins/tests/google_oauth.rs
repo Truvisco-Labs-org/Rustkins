@@ -701,6 +701,71 @@ async fn https_redirect_url_marks_state_and_session_cookies_secure() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn google_oauth_can_restrict_login_to_configured_email() {
+    let mock = start_mock_google().await;
+    let configured_email = "mauricio@portnumber53.com";
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.email = configured_email.to_owned();
+        state.email_verified = true;
+        state.expected_redirect = "http://127.0.0.1/auth/google/callback".to_owned();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let oauth = GoogleOAuthConfig::new(
+        "test-client-id",
+        "test-client-secret",
+        "http://127.0.0.1/auth/google/callback",
+    )
+    .unwrap()
+    .with_allowed_email(configured_email)
+    .unwrap()
+    .with_endpoints(
+        format!("{}/authorize", mock.base),
+        format!("{}/token", mock.base),
+        format!("{}/userinfo", mock.base),
+    )
+    .unwrap();
+    let server = spawn_server_with_google_oauth(Config::new(tmp.path()).with_executors(1), Some(oauth))
+        .await
+        .unwrap();
+    let base = server.url();
+    let client = no_redirect_client();
+
+    // The configured email signs in with a session.
+    let started = begin_login(&client, &base, "/").await;
+    let response = callback(
+        &client,
+        &base,
+        "good-code",
+        &started.state,
+        Some(&started.state_cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(session_cookie_from(&response).is_some());
+
+    // The previous default email is rejected on this server.
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.email = ALLOWED_GOOGLE_EMAIL.to_owned();
+        state.email_verified = true;
+    }
+    let started = begin_login(&client, &base, "/").await;
+    let response = callback(
+        &client,
+        &base,
+        "good-code",
+        &started.state,
+        Some(&started.state_cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(session_cookie_from(&response).is_none());
+
+    server.shutdown().await;
+}
+
 #[test]
 fn oauth_config_validation_rejects_invalid_values() {
     let redirect = "https://ci.example/auth/google/callback";

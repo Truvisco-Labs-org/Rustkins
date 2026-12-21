@@ -52,8 +52,9 @@ authentication, Git integration, artifacts, retention and operational tooling.
   (`/metrics`) endpoints.
 - Optional API tokens with `read` and `write` roles. Browser login uses an
   HttpOnly session cookie. API clients use `Authorization: Bearer <token>`.
-- Optional Google OAuth browser sign-in, restricted to the verified email
-  `mauriciootta@gmail.com`.
+- Optional Google OAuth browser sign-in, restricted to one verified email
+  (`mauriciootta@gmail.com` by default; set `google_allowed_email` or
+  `RUSTKINS_GOOGLE_ALLOWED_EMAIL` to change it).
 - Non-local listen addresses are refused when no tokens and no Google OAuth
   exist, unless `--allow-anonymous` is passed.
 
@@ -170,7 +171,8 @@ Missing keys use the defaults shown here:
   "max_log_bytes": 10485760,
   "google_client_id": "",
   "google_client_secret": "",
-  "google_redirect_url": ""
+  "google_redirect_url": "",
+  "google_allowed_email": ""
 }
 ```
 
@@ -182,6 +184,9 @@ Missing keys use the defaults shown here:
   `--google-redirect-url`. The matching environment variables are
   `RUSTKINS_GOOGLE_CLIENT_ID`, `RUSTKINS_GOOGLE_CLIENT_SECRET` and
   `RUSTKINS_GOOGLE_REDIRECT_URL`. All three values are required together.
+- `--google-allowed-email` (config key `google_allowed_email`, environment
+  variable `RUSTKINS_GOOGLE_ALLOWED_EMAIL`) changes the only Google account
+  email allowed to sign in. Without it, `mauriciootta@gmail.com` is used.
 - The redirect URL must start with `http://` or `https://` and its path must end
   with `/auth/google/callback`. It must not contain a query string or fragment.
 - A copy for systemd is in `packaging/rustkins.example.json`.
@@ -404,30 +409,35 @@ Google OAuth is configured.
 
 ### Google OAuth
 
-Google sign-in is limited to one Google account: **mauriciootta@gmail.com**. The
-Google `email_verified` value must be `true`. Any other account is rejected with
-403 and gets no session.
+Google sign-in is limited to one Google account: **mauriciootta@gmail.com** by
+default. Set `google_allowed_email`, `--google-allowed-email` or
+`RUSTKINS_GOOGLE_ALLOWED_EMAIL` to allow a different verified email, for example
+`mauricio@portnumber53.com` on zenbook. The Google `email_verified` value must
+be `true`. Any other account is rejected with 403 and gets no session.
 
 1. In Google Cloud Console, create an OAuth client ID of type **Web
    application**.
 2. Add an authorized redirect URI equal to your Rustkins URL followed by
    `/auth/google/callback`, for example
    `https://rustkins.example.com/auth/google/callback`. For the book16 homelab,
-   use `https://rustkins16.dev.portnumber53.com/auth/google/callback` (see Ports
-   and homelab proxy).
-3. Start Rustkins with all three Google OAuth values:
+   use `https://rustkins16.dev.portnumber53.com/auth/google/callback`; for the
+   zenbook homelab, use
+   `https://rustkins70.dev.portnumber53.com/auth/google/callback`.
+3. Start Rustkins with all three Google OAuth values (and optionally
+   `RUSTKINS_GOOGLE_ALLOWED_EMAIL`):
 
 ```bash
 RUSTKINS_GOOGLE_CLIENT_ID='...' \
 RUSTKINS_GOOGLE_CLIENT_SECRET='...' \
 RUSTKINS_GOOGLE_REDIRECT_URL='https://rustkins.example.com/auth/google/callback' \
+RUSTKINS_GOOGLE_ALLOWED_EMAIL='mauricio@portnumber53.com' \
 rustkins serve --host 127.0.0.1 --port 18021 --data-dir ./rustkins-data
 ```
 
-You can also put the three keys in the JSON config file or pass
-`--google-client-id`, `--google-client-secret` and `--google-redirect-url`.
-All three must be set together, and the values are validated before the server
-starts.
+You can also put these keys in the JSON config file or pass
+`--google-client-id`, `--google-client-secret`, `--google-redirect-url` and
+`--google-allowed-email`. The three OAuth values must be set together, and the
+values are validated before the server starts.
 
 - The login page shows **Sign in with Google** when OAuth is configured. The link
   goes to `/auth/google`, which sends the browser to Google.
@@ -490,7 +500,9 @@ docker run --rm -p 18021:18021 -v rustkins-data:/data \
 ```
 
 The image runs as a non-root user `rustkins`, stores data in `/data`, exposes
-port 18021 and installs Git and CA certificates. The default command is
+port 18021 and includes Git, OpenSSH client tools, Node.js 22 with npm/npx,
+Go 1.25.1, gcc, curl, jq, OpenSSL and PostgreSQL client tools (`psql` and
+`pg_dump`) for Jenkins-compatible pipelines. The default command is
 `serve --host 0.0.0.0 --port 18021 --data-dir /data`. Without a token, Google
 OAuth or `--allow-anonymous true`, the server refuses to bind `0.0.0.0`.
 

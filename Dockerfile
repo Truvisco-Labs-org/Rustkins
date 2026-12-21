@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 
+FROM node:22-bookworm-slim AS node
+
+FROM golang:1.25.1-bookworm AS go
+
 FROM rust:1-slim-bookworm AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake \
@@ -11,11 +15,30 @@ RUN cargo build --release -p rustkins
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gcc \
+        git \
+        jq \
+        libc6-dev \
+        libstdc++6 \
+        openssh-client \
+        openssl \
+        postgresql-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 rustkins \
-    && mkdir -p /data \
-    && chown rustkins:rustkins /data
+    && groupadd --gid 1000 runner \
+    && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /data/home --shell /bin/bash runner \
+    && mkdir -p /data /data/home \
+    && chown rustkins:rustkins /data /data/home
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=go /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
+ENV HOME=/data/home
 COPY --from=build /src/target/release/rustkins /usr/local/bin/rustkins
 USER rustkins
 VOLUME ["/data"]
