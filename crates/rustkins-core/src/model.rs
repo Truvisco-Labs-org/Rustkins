@@ -489,14 +489,17 @@ mod tests {
                     timeout_secs: None,
                     retries: 0,
                     when: None,
-                }],
+                      ..Default::default()
+                  }],
                 parallel: Vec::new(),
-            }],
+                  ..Default::default()
+              }],
             artifacts: Vec::new(),
             env: Default::default(),
             secrets: Vec::new(),
             post: Default::default(),
-        }
+             ..Default::default()
+         }
     }
 
     #[test]
@@ -551,7 +554,8 @@ mod tests {
             env: Default::default(),
             secrets: Vec::new(),
             post: Default::default(),
-        };
+                ..Default::default()
+            };
         assert!(Job::new("demo", None, empty).is_err());
     }
 

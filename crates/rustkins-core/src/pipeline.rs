@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::condition::parse_condition;
+use crate::credentials::{CredentialKind, validate_credential_reference};
 use crate::error::{Result, RustkinsError};
 
 /// A declarative pipeline: an ordered list of stages, each with ordered steps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
     pub stages: Vec<Stage>,
@@ -21,6 +22,9 @@ pub struct Pipeline {
     /// Names of stored secrets to inject as environment variables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// Environment variable name to secret-text credential id map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: BTreeMap<String, String>,
     /// Steps that run after the main stages finish.
     #[serde(default, skip_serializing_if = "PostActions::is_empty")]
     pub post: PostActions,
@@ -28,9 +32,9 @@ pub struct Pipeline {
 
 /// A named group of steps. Stages run in order.
 ///
-/// A stage normally has `steps`. A stage with `parallel` instead runs each
-/// child stage at the same time; child stages cannot have their own steps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A stage has one of `steps`, `parallel` (child stages that run at the same
+/// time) or `matrix` (one run of child stages per axis value combination).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
     pub name: String,
@@ -38,6 +42,31 @@ pub struct Stage {
     pub steps: Vec<Step>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parallel: Vec<Stage>,
+    /// Optional condition; the stage is skipped when it evaluates to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// Matrix expansion: run `matrix.stages` once per axis value combination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<Matrix>,
+}
+
+/// A matrix stage body. Each axis value combination runs `stages` and `post`
+/// with environment variables named after the axes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Matrix {
+    pub axes: Vec<MatrixAxis>,
+    pub stages: Vec<Stage>,
+    #[serde(default, skip_serializing_if = "PostActions::is_empty")]
+    pub post: PostActions,
+}
+
+/// One matrix axis, for example `GOARCH` with values `amd64` and `arm64`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixAxis {
+    pub name: String,
+    pub values: Vec<String>,
 }
 
 /// Steps that run after the main stages, based on the build result.
@@ -60,13 +89,16 @@ impl PostActions {
 }
 
 /// Git checkout settings for a `git` step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct GitSpec {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<u32>,
+    /// Optional credential id (or `param.NAME` / `env.NAME` reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for GitSpec {
@@ -82,6 +114,8 @@ impl<'de> Deserialize<'de> for GitSpec {
             branch: Option<String>,
             #[serde(default)]
             depth: Option<u32>,
+            #[serde(default)]
+            credentials: Option<String>,
         }
 
         #[derive(Deserialize)]
@@ -96,18 +130,20 @@ impl<'de> Deserialize<'de> for GitSpec {
                 url,
                 branch: None,
                 depth: None,
+                credentials: None,
             },
             Repr::Detailed(detailed) => Self {
                 url: detailed.url,
                 branch: detailed.branch,
                 depth: detailed.depth,
+                credentials: detailed.credentials,
             },
         })
     }
 }
 
 /// One build step: either a shell command (`sh`) or a Git checkout (`git`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,10 +161,56 @@ pub struct Step {
     /// Optional condition; the step is skipped when it evaluates to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// Working directory relative to the build workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Extra environment variables for this step only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Stored credentials bound to environment variables for this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<CredentialBinding>,
+    /// SSH private key credential ids loaded into a temporary ssh-agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_agent: Vec<String>,
+}
+
+/// Bind one stored credential to environment variables for a step.
+///
+/// - `secret_text`: set `env` to the secret value.
+/// - `secret_file`: write the content to a temporary file and set `env` to its path.
+/// - `username_password`: set `username_env` and `password_env`.
+/// - `ssh_private_key`: write the key to a temporary file and set `key_file_env`
+///   (and optional `username_env`).
+///
+/// `id` is a credential id, or a runtime reference such as `param.NAME` or `env.NAME`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialBinding {
+    pub id: String,
+    /// Expected stored credential type, when known (for example from Jenkins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CredentialKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_env: Option<String>,
+    /// Skip this binding when its resolved credential id is empty or the
+    /// credential is not stored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Pipeline {
@@ -186,6 +268,17 @@ impl Pipeline {
             }
         }
 
+        for (name, credential_id) in &self.credentials {
+            validate_env_name(name)?;
+            if !self.env.contains_key(name) && !secret_names.contains(name) {
+                validate_credential_reference(credential_id)?;
+                continue;
+            }
+            return Err(RustkinsError::Validation(format!(
+                "credential environment variable '{name}' conflicts with an env variable or secret of the same name"
+            )));
+        }
+
         let mut stage_names = HashSet::new();
         for (stage_index, stage) in self.stages.iter().enumerate() {
             validate_stage(stage, &mut stage_names, 0, stage_index + 1)?;
@@ -202,29 +295,15 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Number of stages in the pipeline, including parallel child stages.
+    /// Number of stages in the pipeline, including parallel and matrix child stages.
     pub fn stage_count(&self) -> usize {
-        self.stages
-            .iter()
-            .map(|stage| 1 + stage.parallel.len())
-            .sum()
+        self.stages.iter().map(stage_count).sum()
     }
 
-    /// Total number of steps in the pipeline, including post steps.
+    /// Total number of steps in the pipeline, including post and matrix steps.
     pub fn step_count(&self) -> usize {
-        let stages: usize = self
-            .stages
-            .iter()
-            .map(|stage| {
-                stage.steps.len()
-                    + stage
-                        .parallel
-                        .iter()
-                        .map(|child| child.steps.len())
-                        .sum::<usize>()
-            })
-            .sum();
-        stages + self.post.success.len() + self.post.failure.len() + self.post.always.len()
+        let stages: usize = self.stages.iter().map(stage_step_count).sum();
+        stages + post_step_count(&self.post)
     }
 }
 
@@ -251,6 +330,45 @@ impl Step {
     }
 }
 
+fn stage_count(stage: &Stage) -> usize {
+    let children: usize = stage.parallel.iter().map(stage_count).sum();
+    let matrix: usize = stage.matrix.as_ref().map_or(0, |matrix| {
+        matrix_combos(matrix)
+            * matrix
+                .stages
+                .iter()
+                .map(stage_count)
+                .sum::<usize>()
+    });
+    1 + children + matrix
+}
+
+fn stage_step_count(stage: &Stage) -> usize {
+    let parallel: usize = stage.parallel.iter().map(stage_step_count).sum();
+    let matrix: usize = stage.matrix.as_ref().map_or(0, |matrix| {
+        matrix_combos(matrix)
+            * (matrix
+                .stages
+                .iter()
+                .map(stage_step_count)
+                .sum::<usize>()
+                + post_step_count(&matrix.post))
+    });
+    stage.steps.len() + parallel + matrix
+}
+
+fn post_step_count(post: &PostActions) -> usize {
+    post.success.len() + post.failure.len() + post.always.len()
+}
+
+fn matrix_combos(matrix: &Matrix) -> usize {
+    matrix
+        .axes
+        .iter()
+        .map(|axis| axis.values.len().max(1))
+        .product()
+}
+
 fn validate_stage(
     stage: &Stage,
     stage_names: &mut HashSet<String>,
@@ -273,15 +391,34 @@ fn validate_stage(
             "duplicate stage name '{name}'"
         )));
     }
+    if let Some(condition) = &stage.when {
+        if let Err(error) = parse_condition(condition) {
+            let message = match error {
+                RustkinsError::Validation(message) => message,
+                other => other.to_string(),
+            };
+            return Err(RustkinsError::Validation(format!(
+                "stage '{name}' has an invalid condition: {message}"
+            )));
+        }
+    }
+    let kinds = usize::from(!stage.steps.is_empty())
+        + usize::from(!stage.parallel.is_empty())
+        + usize::from(stage.matrix.is_some());
+    if kinds == 0 {
+        return Err(RustkinsError::Validation(format!(
+            "stage '{name}' must contain at least one step or stage"
+        )));
+    }
+    if kinds > 1 {
+        return Err(RustkinsError::Validation(format!(
+            "stage '{name}' must use only one of steps, parallel or matrix"
+        )));
+    }
     if !stage.parallel.is_empty() {
         if depth > 0 {
             return Err(RustkinsError::Validation(format!(
                 "stage '{name}' cannot nest parallel stages"
-            )));
-        }
-        if !stage.steps.is_empty() {
-            return Err(RustkinsError::Validation(format!(
-                "stage '{name}' must use either steps or parallel, not both"
             )));
         }
         for (child_index, child) in stage.parallel.iter().enumerate() {
@@ -289,13 +426,108 @@ fn validate_stage(
         }
         return Ok(());
     }
-    if stage.steps.is_empty() {
-        return Err(RustkinsError::Validation(format!(
-            "stage '{name}' must contain at least one step"
-        )));
+    if let Some(matrix) = &stage.matrix {
+        if depth > 0 {
+            return Err(RustkinsError::Validation(format!(
+                "stage '{name}' cannot nest a matrix stage"
+            )));
+        }
+        validate_matrix(name, matrix, stage_names)?;
+        return Ok(());
     }
     for (step_index, step) in stage.steps.iter().enumerate() {
         validate_step(step, name, step_index + 1)?;
+    }
+    Ok(())
+}
+
+fn validate_matrix(
+    stage_name: &str,
+    matrix: &Matrix,
+    stage_names: &mut HashSet<String>,
+) -> Result<()> {
+    if matrix.axes.is_empty() {
+        return Err(RustkinsError::Validation(format!(
+            "matrix stage '{stage_name}' needs at least one axis"
+        )));
+    }
+    if matrix.axes.len() > 8 {
+        return Err(RustkinsError::Validation(format!(
+            "matrix stage '{stage_name}' has too many axes (maximum 8)"
+        )));
+    }
+    let mut axis_names = HashSet::new();
+    let mut combos: usize = 1;
+    for axis in &matrix.axes {
+        validate_env_name(&axis.name).map_err(|error| {
+            RustkinsError::Validation(format!("matrix stage '{stage_name}': {error}"))
+        })?;
+        if !axis_names.insert(axis.name.clone()) {
+            return Err(RustkinsError::Validation(format!(
+                "matrix stage '{stage_name}' has duplicate axis '{}'",
+                axis.name
+            )));
+        }
+        if axis.values.is_empty() {
+            return Err(RustkinsError::Validation(format!(
+                "matrix axis '{}' in stage '{stage_name}' needs at least one value",
+                axis.name
+            )));
+        }
+        if axis.values.len() > 64 {
+            return Err(RustkinsError::Validation(format!(
+                "matrix axis '{}' in stage '{stage_name}' has too many values (maximum 64)",
+                axis.name
+            )));
+        }
+        let mut seen = HashSet::new();
+        for value in &axis.values {
+            if value.trim().is_empty() || value.len() > 128 {
+                return Err(RustkinsError::Validation(format!(
+                    "matrix axis '{}' in stage '{stage_name}' has an invalid value",
+                    axis.name
+                )));
+            }
+            if value.chars().any(|c| c.is_control() || c == '\0') {
+                return Err(RustkinsError::Validation(format!(
+                    "matrix axis '{}' in stage '{stage_name}' value must not contain control characters",
+                    axis.name
+                )));
+            }
+            if !seen.insert(value.clone()) {
+                return Err(RustkinsError::Validation(format!(
+                    "matrix axis '{}' in stage '{stage_name}' has duplicate value '{value}'",
+                    axis.name
+                )));
+            }
+        }
+        combos = combos.checked_mul(axis.values.len()).ok_or_else(|| {
+            RustkinsError::Validation(format!(
+                "matrix stage '{stage_name}' has too many combinations"
+            ))
+        })?;
+    }
+    if combos > 64 {
+        return Err(RustkinsError::Validation(format!(
+            "matrix stage '{stage_name}' has too many combinations (maximum 64)"
+        )));
+    }
+    if matrix.stages.is_empty() {
+        return Err(RustkinsError::Validation(format!(
+            "matrix stage '{stage_name}' needs at least one stage"
+        )));
+    }
+    for (child_index, child) in matrix.stages.iter().enumerate() {
+        validate_stage(child, stage_names, 1, child_index + 1)?;
+    }
+    for (kind, steps) in [
+        ("success", &matrix.post.success),
+        ("failure", &matrix.post.failure),
+        ("always", &matrix.post.always),
+    ] {
+        for (step_index, step) in steps.iter().enumerate() {
+            validate_step(step, &format!("matrix.post.{kind}"), step_index + 1)?;
+        }
     }
     Ok(())
 }
@@ -370,6 +602,136 @@ fn validate_step(step: &Step, stage: &str, step_number: usize) -> Result<()> {
             "step {step_number} in stage '{stage}' has an invalid condition: {message}"
         )));
     }
+    if let Some(dir) = &step.dir {
+        validate_step_dir(dir).map_err(|error| {
+            RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' has an invalid dir: {error}"
+            ))
+        })?;
+    }
+    for (name, value) in &step.env {
+        validate_env_name(name)?;
+        if value.len() > 4096 {
+            return Err(RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' env '{name}' value is too long (maximum 4096 bytes)"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' env '{name}' value must not contain NUL bytes"
+            )));
+        }
+    }
+    for (binding_index, binding) in step.credentials.iter().enumerate() {
+        validate_credential_reference(&binding.id).map_err(|error| {
+            RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' credential binding {} has an invalid id: {error}",
+                binding_index + 1
+            ))
+        })?;
+        for variable in [
+            &binding.env,
+            &binding.username_env,
+            &binding.password_env,
+            &binding.key_file_env,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_env_name(variable)?;
+        }
+        if binding.env.is_none()
+            && binding.username_env.is_none()
+            && binding.password_env.is_none()
+            && binding.key_file_env.is_none()
+        {
+            return Err(RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' credential binding {} must set env, username_env, password_env or key_file_env",
+                binding_index + 1
+            )));
+        }
+        if let Some(kind) = binding.kind {
+            let matches = match kind {
+                CredentialKind::SecretText | CredentialKind::SecretFile => {
+                    binding.env.is_some()
+                        && binding.username_env.is_none()
+                        && binding.password_env.is_none()
+                        && binding.key_file_env.is_none()
+                }
+                CredentialKind::UsernamePassword => {
+                    binding.username_env.is_some()
+                        && binding.password_env.is_some()
+                        && binding.env.is_none()
+                        && binding.key_file_env.is_none()
+                }
+                CredentialKind::SshPrivateKey => {
+                    binding.key_file_env.is_some()
+                        && binding.env.is_none()
+                        && binding.password_env.is_none()
+                }
+            };
+            if !matches {
+                return Err(RustkinsError::Validation(format!(
+                    "step {step_number} in stage '{stage}' credential binding {} has a type that does not match its variables",
+                    binding_index + 1
+                )));
+            }
+        }
+    }
+    for reference in &step.ssh_agent {
+        validate_credential_reference(reference).map_err(|error| {
+            RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' has an invalid ssh_agent credential: {error}"
+            ))
+        })?;
+    }
+    if let Some(git) = &step.git
+        && let Some(credentials) = &git.credentials
+    {
+        validate_credential_reference(credentials).map_err(|error| {
+            RustkinsError::Validation(format!(
+                "step {step_number} in stage '{stage}' has an invalid git credential: {error}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Check that a step working directory is a safe relative path.
+pub fn validate_step_dir(path: &str) -> Result<()> {
+    if path.is_empty() {
+        return Err(RustkinsError::Validation(
+            "directory must not be empty".to_owned(),
+        ));
+    }
+    if path.len() > 512 {
+        return Err(RustkinsError::Validation(
+            "directory must be at most 512 characters".to_owned(),
+        ));
+    }
+    if path != path.trim() {
+        return Err(RustkinsError::Validation(
+            "directory must not have leading or trailing spaces".to_owned(),
+        ));
+    }
+    if path.starts_with('/') || path.contains('\\') {
+        return Err(RustkinsError::Validation(format!(
+            "directory '{path}' must be a relative path with '/' separators"
+        )));
+    }
+    if path.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(RustkinsError::Validation(
+            "directory must not contain control characters".to_owned(),
+        ));
+    }
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(RustkinsError::Validation(format!(
+            "directory '{path}' contains an unsafe segment"
+        )));
+    }
     Ok(())
 }
 
@@ -419,12 +781,11 @@ pub fn validate_artifact_path(path: &str) -> Result<()> {
             "artifact path must not have leading or trailing spaces".to_owned(),
         ));
     }
-    if !path
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-    {
+    if !path.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '*' | '?')
+    }) {
         return Err(RustkinsError::Validation(format!(
-            "artifact path '{path}' may only contain letters, digits, '.', '_', '-' and '/'"
+            "artifact path '{path}' may only contain letters, digits, '.', '_', '-', '/', '*' and '?'"
         )));
     }
     if path.starts_with('/') {
@@ -493,7 +854,8 @@ stages:
             timeout_secs: None,
             retries: 0,
             when: None,
-        };
+                ..Default::default()
+            };
         assert_eq!(named.label(), "compile");
 
         let unnamed = Step {
@@ -503,7 +865,8 @@ stages:
             timeout_secs: None,
             retries: 0,
             when: None,
-        };
+                ..Default::default()
+            };
         assert_eq!(unnamed.label(), "sh: echo build");
 
         let long = Step {
@@ -513,7 +876,8 @@ stages:
             timeout_secs: None,
             retries: 0,
             when: None,
-        };
+                ..Default::default()
+            };
         let label = long.label();
         assert!(label.ends_with("..."), "label was {label}");
         assert!(label.chars().count() <= 56, "label was {label}");
@@ -583,6 +947,18 @@ stages:
 
         let zero_depth = "stages:\n  - name: Build\n    steps:\n      - git:\n          url: https://example.com/repo.git\n          depth: 0\n";
         assert!(Pipeline::from_yaml_str(zero_depth).is_err());
+    }
+
+    #[test]
+    fn validates_credential_binding_kind() {
+        let good = "stages:\n  - name: Build\n    steps:\n      - sh: echo hi\n        credentials:\n          - id: f\n            env: ENV_FILE\n            kind: secret_file\n";
+        assert!(Pipeline::from_yaml_str(good).is_ok());
+        let bad = "stages:\n  - name: Build\n    steps:\n      - sh: echo hi\n        credentials:\n          - id: f\n            env: ENV_FILE\n            kind: ssh_private_key\n";
+        let error = Pipeline::from_yaml_str(bad).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match its variables"),
+            "{error}"
+        );
     }
 
     #[test]

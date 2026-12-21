@@ -105,6 +105,14 @@ On book14, a matching `30-rustkins.conf` vhost serves
 `rustkins14.dev.portnumber53.com` and `api-rustkins14.dev.portnumber53.com` on
 port `18021`.
 
+On book14, the homelab nginx container `homelab-nginx-book14` runs from
+`~/.config/homelab-nginx/compose.yaml`. The user LaunchAgent
+`~/Library/LaunchAgents/com.portnumber53.homelab-nginx-book14.plist` (label
+`com.portnumber53.homelab-nginx-book14`) starts Docker Desktop at login, waits
+for the Docker engine, and runs `docker compose up -d` to ensure the proxy
+container is running, recreating it when missing. Logs go to
+`~/Library/Logs/HomelabNginx/`.
+
 This repository contains the Rust web UI and API, but no Vite+React frontend.
 For Google sign-in, set
 `RUSTKINS_GOOGLE_REDIRECT_URL=https://rustkins16.dev.portnumber53.com/auth/google/callback`
@@ -307,6 +315,37 @@ post:
   `rustkins secret delete --data-dir ./rustkins-data --name API_TOKEN`.
   Values live in `<data-dir>/secrets.json` (mode 600 on Unix); `list` prints
   names only.
+- Credentials are stored separately in `<data-dir>/credentials.json` (mode 600
+  on Unix) and are bound per step, never injected globally. Types are `secret-text`, `secret-file`,
+  `username-password` and `ssh-private-key`:
+  `printf 'value' | rustkins credential set --data-dir ./rustkins-data --id prod-db --type secret-text`,
+  `rustkins credential list --data-dir ./rustkins-data`,
+  `rustkins credential scan --data-dir ./rustkins-data`, and
+  `rustkins credential delete --data-dir ./rustkins-data --id prod-db`.
+  `scan` reads all jobs without changing the data directory and prints every
+  required credential id with its expected type, `set`/`missing` status and the
+  jobs that use it. Type names use the same underscore form as `kind` in
+  `credentials.json`: `secret_text`, `secret_file`, `username_password` and
+  `ssh_private_key`. Bindings can set `kind` to record the expected type from
+  the source Jenkinsfile.
+  Steps use `credentials: [{id, env}]`, `{id, username_env, password_env}` or
+  `{id, key_file_env}` and `ssh_agent: [credential-id]`. Set `optional: true`
+  on a binding to skip it when its credential id resolves to empty or the
+  credential is not stored. The build log notes each skipped optional binding.
+  Credential ids can be dynamic with `param.NAME` or `env.NAME`.
+  `GET /api/credentials` lists ids, types and descriptions only.
+- Jenkins compatibility: steps support `dir`, per-step `env`, `git` checkout,
+  `when` on stages and steps, stage `matrix`, `sh` with retries/timeouts and
+  Jenkins variables (`WORKSPACE`, `JOB_NAME`, `BUILD_NUMBER`, `BUILD_TAG`,
+  `BRANCH_NAME`, `GIT_COMMIT`). A step can append `KEY=VALUE` lines to
+  `$RUSTKINS_ENV_FILE`; following steps and stages see those variables in their
+  shell environment and in `env.NAME` conditions.
+- `artifacts` accepts relative paths and globs (`*`, `?`, `**`) such as
+  `backend/bin/facebook-import-*`. Archived artifact downloads reject globs.
+- `scripts/import_jenkins.py translate` converts a Jenkinsfile into a job JSON;
+  `scripts/import_jenkins.py import-all` reads Jenkins job metadata and
+  Jenkinsfiles and writes job definitions. Jobs 7 (Averto), 32 (Homelab) and
+  35 (MauricioOtta) have job-specific translations; job 48 has a brace repair.
 
 ## HTTP API
 
@@ -317,6 +356,7 @@ post:
 | GET | `/metrics` | Prometheus text metrics (`read` role or auth off) |
 | GET | `/api/version` | Name and version |
 | GET | `/api/jobs` | List jobs |
+| GET | `/api/credentials` | List credential ids, types and descriptions (never values) |
 | GET | `/api/queue` | Executor slots, running builds and queued builds |
 | POST | `/api/jobs` | Create a job from JSON (`name`, optional `description`, `pipeline`, `max_concurrent`, `parameters`) |
 | POST | `/api/jobs/yaml?name=<name>` | Create a job from a YAML pipeline body |
@@ -489,7 +529,8 @@ On macOS book16, Rustkins runs as the user LaunchAgent
 `packaging/com.portnumber53.rustkins.plist`. After rebuilding
 `target/release/rustkins`, install it to `~/.local/bin/rustkins` and run
 `launchctl kickstart -k gui/$(id -u)/com.portnumber53.rustkins` to start the
-new binary.
+new binary. On book14, the LaunchAgent PATH puts `~/.local/bin` before
+`/opt/homebrew/bin` so jobs use the working `node` and `npm` there.
 
 ## Data directory
 
@@ -502,6 +543,7 @@ new binary.
   artifacts/<job>/<number>/
   tokens.json
   secrets.json
+  credentials.json
   webhook_secret
 ```
 

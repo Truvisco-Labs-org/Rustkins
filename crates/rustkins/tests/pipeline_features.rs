@@ -2,7 +2,7 @@ mod common;
 
 use common::{TestServer, sample_pipeline, wait_for_finished};
 use reqwest::StatusCode;
-use rustkins::{BuildStatus, NewJob, SecretStore};
+use rustkins::{BuildStatus, CredentialStore, CredentialValue, NewJob, SecretStore};
 use serde_json::json;
 
 async fn create_yaml_job(server: &TestServer, name: &str, yaml: &str) {
@@ -195,6 +195,59 @@ async fn env_and_secrets_are_injected_and_missing_secret_fails() {
 }
 
 #[tokio::test]
+async fn optional_credentials_skip_missing_values_and_required_ones_fail() {
+    let server = TestServer::start(1).await;
+    CredentialStore::new(server.data_dir())
+        .set(
+            "present-optional",
+            None,
+            CredentialValue::SecretText("opt-value".to_owned()),
+        )
+        .unwrap();
+    create_yaml_job(
+        &server,
+        "optional-creds",
+        "stages:\n  - name: Run\n    steps:\n      - sh: echo \"present=${PRESENT} missing=${MISSING:-unset}\"\n        credentials:\n          - id: present-optional\n            env: PRESENT\n            optional: true\n          - id: missing-optional\n            env: MISSING\n            optional: true\n",
+    )
+    .await;
+    assert_eq!(
+        trigger(&server, "optional-creds", json!({})).await,
+        StatusCode::CREATED
+    );
+    let build = wait_for_finished(&server.client, &server.base_url(), "optional-creds", 1).await;
+    assert_eq!(build.status, BuildStatus::Success, "{build:?}");
+    let log = read_log(&server, "optional-creds", 1).await;
+    assert!(log.contains("present=opt-value missing=unset"), "{log}");
+    assert!(
+        log.contains("optional credential 'missing-optional' is not stored; skipping"),
+        "{log}"
+    );
+
+    create_yaml_job(
+        &server,
+        "required-creds",
+        "stages:\n  - name: Run\n    steps:\n      - sh: echo should-not-run\n        credentials:\n          - id: missing-required\n            env: REQUIRED\n",
+    )
+    .await;
+    assert_eq!(
+        trigger(&server, "required-creds", json!({})).await,
+        StatusCode::CREATED
+    );
+    let build = wait_for_finished(&server.client, &server.base_url(), "required-creds", 1).await;
+    assert_eq!(build.status, BuildStatus::Failed);
+    assert!(
+        build
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("credential 'missing-required' not found")),
+        "{build:?}"
+    );
+    let log = read_log(&server, "required-creds", 1).await;
+    assert!(log.contains("credential 'missing-required' not found"), "{log}");
+    assert!(!log.contains("+ echo should-not-run"), "{log}");
+}
+
+#[tokio::test]
 async fn parallel_stages_run_at_the_same_time_and_fail_on_branch_error() {
     let server = TestServer::start(1).await;
     create_yaml_job(
@@ -283,7 +336,8 @@ async fn conditions_skip_steps_based_on_branch_parameters_and_env() {
                         timeout_secs: None,
                         retries: 0,
                         when: Some("branch == 'main' && param.TARGET == 'prod'".to_owned()),
-                    },
+                         ..Default::default()
+                     },
                     rustkins::Step {
                         name: None,
                         sh: "echo dev-branch".to_owned(),
@@ -291,7 +345,8 @@ async fn conditions_skip_steps_based_on_branch_parameters_and_env() {
                         timeout_secs: None,
                         retries: 0,
                         when: Some("branch == 'dev'".to_owned()),
-                    },
+                         ..Default::default()
+                     },
                     rustkins::Step {
                         name: None,
                         sh: "echo deployed".to_owned(),
@@ -299,7 +354,8 @@ async fn conditions_skip_steps_based_on_branch_parameters_and_env() {
                         timeout_secs: None,
                         retries: 0,
                         when: Some("env.DEPLOY == 'yes'".to_owned()),
-                    },
+                         ..Default::default()
+                     },
                     rustkins::Step {
                         name: None,
                         sh: "echo not-prod".to_owned(),
@@ -307,17 +363,20 @@ async fn conditions_skip_steps_based_on_branch_parameters_and_env() {
                         timeout_secs: None,
                         retries: 0,
                         when: Some("param.TARGET != 'prod'".to_owned()),
-                    },
+                         ..Default::default()
+                     },
                 ],
                 parallel: Vec::new(),
-            }],
+                  ..Default::default()
+              }],
             artifacts: Vec::new(),
             env: [("DEPLOY".to_owned(), "yes".to_owned())]
                 .into_iter()
                 .collect(),
             secrets: Vec::new(),
             post: Default::default(),
-        },
+              ..Default::default()
+          },
         max_concurrent: None,
         parameters: vec![rustkins::ParameterDef {
             name: "TARGET".to_owned(),

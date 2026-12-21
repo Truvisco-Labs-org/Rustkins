@@ -81,16 +81,19 @@ pub fn sample_pipeline(stages: &[(&str, &[&str])]) -> Pipeline {
                         timeout_secs: None,
                         retries: 0,
                         when: None,
-                    })
+                          ..Default::default()
+                      })
                     .collect(),
                 parallel: Vec::new(),
-            })
+                   ..Default::default()
+               })
             .collect(),
         artifacts: Vec::new(),
         env: Default::default(),
         secrets: Vec::new(),
         post: Default::default(),
-    }
+         ..Default::default()
+     }
 }
 
 pub fn sample_job(name: &str, stages: &[(&str, &[&str])]) -> NewJob {
@@ -122,7 +125,8 @@ pub fn pipeline_from_stage_rows(rows: &[Vec<String>]) -> Pipeline {
                 timeout_secs: None,
                 retries: 0,
                 when: None,
-            }),
+                   ..Default::default()
+               }),
             None => stages.push(Stage {
                 name: stage_name.clone(),
                 steps: vec![Step {
@@ -132,9 +136,11 @@ pub fn pipeline_from_stage_rows(rows: &[Vec<String>]) -> Pipeline {
                     timeout_secs: None,
                     retries: 0,
                     when: None,
-                }],
+                      ..Default::default()
+                  }],
                 parallel: Vec::new(),
-            }),
+                   ..Default::default()
+               }),
         }
     }
     Pipeline {
@@ -143,7 +149,8 @@ pub fn pipeline_from_stage_rows(rows: &[Vec<String>]) -> Pipeline {
         env: Default::default(),
         secrets: Vec::new(),
         post: Default::default(),
-    }
+         ..Default::default()
+     }
 }
 
 /// Build a single-stage pipeline from Gherkin table rows shaped `[command]`.
@@ -161,7 +168,8 @@ pub fn pipeline_from_command_rows(stage_name: &str, rows: &[Vec<String>]) -> Pip
                 timeout_secs: None,
                 retries: 0,
                 when: None,
-            }
+                 ..Default::default()
+             }
         })
         .collect();
     Pipeline {
@@ -169,12 +177,14 @@ pub fn pipeline_from_command_rows(stage_name: &str, rows: &[Vec<String>]) -> Pip
             name: stage_name.to_owned(),
             steps,
             parallel: Vec::new(),
-        }],
+              ..Default::default()
+          }],
         artifacts: Vec::new(),
         env: Default::default(),
         secrets: Vec::new(),
         post: Default::default(),
-    }
+         ..Default::default()
+     }
 }
 
 pub async fn fetch_build(client: &Client, base_url: &str, job: &str, number: u64) -> BuildRecord {

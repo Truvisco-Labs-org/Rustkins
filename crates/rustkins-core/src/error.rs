@@ -31,6 +31,9 @@ pub enum RustkinsError {
     #[error("secret '{0}' not found")]
     SecretNotFound(String),
 
+    #[error("credential '{0}' not found")]
+    CredentialNotFound(String),
+
     #[error("artifact '{path}' not found for build {number} of job '{job}'")]
     ArtifactNotFound {
         job: String,

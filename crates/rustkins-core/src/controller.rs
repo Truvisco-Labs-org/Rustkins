@@ -13,6 +13,7 @@ use crate::model::{
     ArtifactInfo, BuildRecord, BuildStatus, ExecutorState, Job, JobSummary, NewJob, ParameterDef,
     QueueState, TriggerOptions, UpdateJob,
 };
+use crate::credentials::{CredentialStore, CredentialValue, resolve_credential_reference};
 use crate::runner::{RunContext, RunFailure, run_pipeline_cancellable};
 use crate::secrets::SecretStore;
 use crate::store::Store;
@@ -548,6 +549,41 @@ impl Controller {
 }
 
 impl Inner {
+    /// Resolve job-level secrets and credential environment variables.
+    fn resolve_pipeline_env(
+        root: &std::path::Path,
+        pipeline: &crate::pipeline::Pipeline,
+        parameters: &BTreeMap<String, String>,
+        env: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        if !pipeline.secrets.is_empty() {
+            env.extend(SecretStore::new(root).resolve(&pipeline.secrets)?);
+        }
+        if !pipeline.credentials.is_empty() {
+            let store = CredentialStore::new(root);
+            for (variable, reference) in &pipeline.credentials {
+                let id = resolve_credential_reference(reference, parameters, env);
+                if id.is_empty() {
+                    return Err(RustkinsError::Validation(format!(
+                        "credential reference for '{variable}' is empty"
+                    )));
+                }
+                match store.get(&id)? {
+                    CredentialValue::SecretText(value) => {
+                        env.insert(variable.clone(), value);
+                    }
+                    other => {
+                        return Err(RustkinsError::Validation(format!(
+                            "credential '{id}' for '{variable}' must be secret-text, not {}",
+                            other.kind().as_str()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn fail_running_builds(&self, reason: &str) {
         let mut builds = self.builds.lock().expect("builds lock poisoned");
         for (job_name, map) in builds.iter_mut() {
@@ -627,37 +663,37 @@ impl Inner {
         };
 
         let mut env = item.job.pipeline.env.clone();
-        if !item.job.pipeline.secrets.is_empty() {
-            match SecretStore::new(self.store.root()).resolve(&item.job.pipeline.secrets) {
-                Ok(values) => env.extend(values),
-                Err(error) => {
-                    self.cancellations
-                        .lock()
-                        .expect("cancellations lock poisoned")
-                        .remove(&(job_name.clone(), number));
-                    append_log_line(
-                        &self.store,
-                        &job_name,
-                        number,
-                        &format!("ERROR: {error}"),
-                        self.max_log_bytes,
-                    );
-                    append_log_line(
-                        &self.store,
-                        &job_name,
-                        number,
-                        "Finished: FAILURE",
-                        self.max_log_bytes,
-                    );
-                    self.finish_build(
-                        &job_name,
-                        number,
-                        BuildStatus::Failed,
-                        Some(error.to_string()),
-                    );
-                    return;
-                }
-            }
+        if let Err(error) = Inner::resolve_pipeline_env(
+            self.store.root(),
+            &item.job.pipeline,
+            &parameters,
+            &mut env,
+        ) {
+            self.cancellations
+                .lock()
+                .expect("cancellations lock poisoned")
+                .remove(&(job_name.clone(), number));
+            append_log_line(
+                &self.store,
+                &job_name,
+                number,
+                &format!("ERROR: {error}"),
+                self.max_log_bytes,
+            );
+            append_log_line(
+                &self.store,
+                &job_name,
+                number,
+                "Finished: FAILURE",
+                self.max_log_bytes,
+            );
+            self.finish_build(
+                &job_name,
+                number,
+                BuildStatus::Failed,
+                Some(error.to_string()),
+            );
+            return;
         }
         let workspace = self.store.workspace_path(&job_name, number);
         let context = RunContext {
@@ -670,6 +706,8 @@ impl Inner {
             parameters,
             max_log_bytes: self.max_log_bytes,
             env,
+            data_dir: self.store.root().to_path_buf(),
+            runtime_env: Default::default(),
         };
 
         let outcome = run_pipeline_cancellable(&item.job.pipeline, &context, Some(cancel_rx)).await;
@@ -734,7 +772,7 @@ impl Inner {
         paths: &[String],
     ) {
         for path in paths {
-            if !workspace.join(path).exists() {
+            if !path.contains(['*', '?']) && !workspace.join(path).exists() {
                 append_log_line(
                     &self.store,
                     job,
@@ -965,16 +1003,19 @@ mod tests {
                             timeout_secs: None,
                             retries: 0,
                             when: None,
-                        })
+                              ..Default::default()
+                          })
                         .collect(),
                     parallel: Vec::new(),
-                })
+                       ..Default::default()
+                   })
                 .collect(),
             artifacts: Vec::new(),
             env: Default::default(),
             secrets: Vec::new(),
             post: Default::default(),
-        }
+             ..Default::default()
+         }
     }
 
     fn new_job(name: &str, stages: &[(&str, &[&str])]) -> NewJob {
@@ -1049,7 +1090,8 @@ mod tests {
                 env: Default::default(),
                 secrets: Vec::new(),
                 post: Default::default(),
-            },
+                  ..Default::default()
+              },
             max_concurrent: None,
             parameters: Vec::new(),
         });

@@ -21,11 +21,13 @@ use tokio::task::JoinHandle;
 
 pub use google::{ALLOWED_GOOGLE_EMAIL, GoogleOAuthConfig};
 pub use rustkins_core::{
-    ArtifactInfo, BuildRecord, BuildStatus, Config, Controller, CreatedToken, ExecutorState,
-    GitSpec, Job, JobSummary, NewJob, ParameterDef, Pipeline, PostActions, QueueState, Role,
-    RustkinsError, SecretStore, Stage, Step, TokenStore, TokenSummary, TriggerOptions, UpdateJob,
-    clear_webhook_secret, generate_random_hex, set_webhook_secret, validate_env_name,
-    verify_webhook_secret,
+    ArtifactInfo, BuildRecord, BuildStatus, Config, Controller, CreatedToken, CredentialBinding,
+    CredentialKind, CredentialMeta, CredentialScan, CredentialStore, CredentialValue,
+    DynamicCredentialReference, ExecutorState, GitSpec, Job, JobSummary, Matrix, MatrixAxis,
+    NewJob, ParameterDef, Pipeline, PostActions, QueueState, RequiredCredential, Role,
+    RustkinsError, SecretStore, Stage, Step, TokenStore,
+    TokenSummary, TriggerOptions, UpdateJob, clear_webhook_secret, generate_random_hex,
+    scan_job_credentials, set_webhook_secret, validate_env_name, verify_webhook_secret,
 };
 
 #[derive(Clone)]
@@ -52,6 +54,7 @@ pub fn app_with_google_oauth(
         .route("/api/version", get(version))
         .route("/metrics", get(metrics))
         .route("/api/jobs", get(list_jobs).post(create_job))
+        .route("/api/credentials", get(list_credentials))
         .route("/api/queue", get(get_queue))
         .route("/api/jobs/yaml", post(create_job_from_yaml))
         .route(
@@ -109,7 +112,9 @@ pub(crate) fn status_for_error(error: &RustkinsError) -> StatusCode {
         RustkinsError::Validation(_) | RustkinsError::Yaml(_) => StatusCode::BAD_REQUEST,
         RustkinsError::TokenExists(_) => StatusCode::CONFLICT,
         RustkinsError::AuthRequired => StatusCode::BAD_REQUEST,
-        RustkinsError::SecretNotFound(_) => StatusCode::NOT_FOUND,
+        RustkinsError::SecretNotFound(_) | RustkinsError::CredentialNotFound(_) => {
+            StatusCode::NOT_FOUND
+        }
         RustkinsError::Io(_) | RustkinsError::Json(_) | RustkinsError::QueueClosed => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -142,6 +147,13 @@ async fn list_jobs(State(state): State<AppState>) -> Json<Vec<JobSummary>> {
 
 async fn get_queue(State(state): State<AppState>) -> Json<QueueState> {
     Json(state.controller.queue_state())
+}
+
+async fn list_credentials(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<CredentialMeta>>, ApiError> {
+    let store = CredentialStore::new(state.controller.data_dir());
+    Ok(Json(store.list()?))
 }
 
 async fn create_job(

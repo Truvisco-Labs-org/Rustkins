@@ -1,4 +1,5 @@
 /target
 /rustkins-data
 .DS_Store
+client_secret_*.json
 **/*.rs.bk

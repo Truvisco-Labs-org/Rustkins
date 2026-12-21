@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use rustkins::{
-    Config, GoogleOAuthConfig, Role, SecretStore, TokenStore, clear_webhook_secret,
-    serve_with_google_oauth, set_webhook_secret,
+    Config, CredentialKind, CredentialStore, CredentialValue, GoogleOAuthConfig, Role,
+    SecretStore, TokenStore, clear_webhook_secret, scan_job_credentials, serve_with_google_oauth,
+    set_webhook_secret,
 };
 use serde::Deserialize;
 
@@ -74,6 +76,54 @@ enum Command {
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+    /// Manage stored credentials for pipelines
+    Credential {
+        #[command(subcommand)]
+        command: CredentialCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CredentialCommand {
+    /// Set a credential. Read the secret value from standard input.
+    Set {
+        /// Directory for jobs, builds, logs and workspaces
+        #[arg(long, default_value = "./rustkins-data")]
+        data_dir: PathBuf,
+        /// Credential id used by pipelines
+        #[arg(long)]
+        id: String,
+        /// Credential type: secret-text, secret-file, username-password or ssh-private-key
+        #[arg(long = "type")]
+        kind: String,
+        /// Username for username-password and ssh-private-key credentials
+        #[arg(long)]
+        username: Option<String>,
+        /// Optional description shown in listings
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List credential ids, types and descriptions (never values)
+    List {
+        /// Directory for jobs, builds, logs and workspaces
+        #[arg(long, default_value = "./rustkins-data")]
+        data_dir: PathBuf,
+    },
+    /// Scan jobs and report every required credential id, expected type and jobs
+    Scan {
+        /// Directory for jobs, builds, logs and workspaces
+        #[arg(long, default_value = "./rustkins-data")]
+        data_dir: PathBuf,
+    },
+    /// Delete a credential by id
+    Delete {
+        /// Directory for jobs, builds, logs and workspaces
+        #[arg(long, default_value = "./rustkins-data")]
+        data_dir: PathBuf,
+        /// Credential id to delete
+        #[arg(long)]
+        id: String,
     },
 }
 
@@ -442,6 +492,158 @@ async fn main() {
                     std::process::exit(1);
                 }
             },
+        },
+        Command::Credential { command } => match command {
+            CredentialCommand::Set {
+                data_dir,
+                id,
+                kind,
+                username,
+                description,
+            } => {
+                let kind: CredentialKind = match kind.parse() {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        eprintln!("rustkins: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                let mut value = String::new();
+                if let Err(error) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)
+                {
+                    eprintln!("rustkins: could not read credential value: {error}");
+                    std::process::exit(1);
+                }
+                let store = CredentialStore::new(&data_dir);
+                let credential = match kind {
+                    CredentialKind::SecretText => CredentialValue::SecretText(value),
+                    CredentialKind::SecretFile => CredentialValue::SecretFile(value),
+                    CredentialKind::UsernamePassword => {
+                        let Some(username) = username else {
+                            eprintln!("rustkins: --username is required for username-password credentials");
+                            std::process::exit(1);
+                        };
+                        CredentialValue::UsernamePassword {
+                            username,
+                            password: value,
+                        }
+                    }
+                    CredentialKind::SshPrivateKey => CredentialValue::SshPrivateKey {
+                        username,
+                        private_key: value,
+                    },
+                };
+                match store.set(&id, description.as_deref(), credential) {
+                    Ok(()) => println!("Credential '{id}' saved."),
+                    Err(error) => {
+                        eprintln!("rustkins: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            CredentialCommand::List { data_dir } => match CredentialStore::new(&data_dir).list() {
+                Ok(list) => {
+                    for meta in list {
+                        println!(
+                            "{}\t{}\t{}",
+                            meta.id,
+                            meta.kind.as_str(),
+                            meta.description.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!("rustkins: {error}");
+                    std::process::exit(1);
+                }
+            },
+            CredentialCommand::Scan { data_dir } => {
+                let stored = match CredentialStore::new(&data_dir).list() {
+                    Ok(list) => list
+                        .into_iter()
+                        .map(|meta| (meta.id, meta.kind))
+                        .collect::<BTreeMap<String, CredentialKind>>(),
+                    Err(error) => {
+                        eprintln!("rustkins: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                let scan = match scan_job_credentials(&data_dir) {
+                    Ok(scan) => scan,
+                    Err(error) => {
+                        eprintln!("rustkins: {error}");
+                        std::process::exit(1);
+                    }
+                };
+                println!("ID\tTYPE\tSTATUS\tJOBS");
+                let mut set = 0usize;
+                let mut missing = 0usize;
+                let mut mismatch = 0usize;
+                for required in &scan.required {
+                    let types = if required.types.len() == 1 {
+                        required.types[0].json_name().to_owned()
+                    } else {
+                        format!(
+                            "conflict:{}",
+                            required
+                                .types
+                                .iter()
+                                .map(|kind| kind.json_name())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    };
+                    let status = match stored.get(&required.id) {
+                        None => {
+                            missing += 1;
+                            "missing".to_owned()
+                        }
+                        Some(kind) if required.types.contains(kind) => {
+                            set += 1;
+                            "set".to_owned()
+                        }
+                        Some(kind) => {
+                            mismatch += 1;
+                            format!("type-mismatch:{}", kind.json_name())
+                        }
+                    };
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        required.id,
+                        types,
+                        status,
+                        required.jobs.join(",")
+                    );
+                }
+                if !scan.dynamic.is_empty() {
+                    println!();
+                    println!("Dynamic credential references (resolved at build time, not listed as ids):");
+                    for item in &scan.dynamic {
+                        println!("\t{}\t{}", item.reference, item.jobs.join(","));
+                    }
+                }
+                println!();
+                println!(
+                    "{} required credentials: {} set, {} missing, {} wrong type.",
+                    scan.required.len(),
+                    set,
+                    missing,
+                    mismatch
+                );
+            }
+            CredentialCommand::Delete { data_dir, id } => {
+                match CredentialStore::new(&data_dir).remove(&id) {
+                    Ok(true) => println!("Credential '{id}' deleted."),
+                    Ok(false) => {
+                        eprintln!("rustkins: credential '{id}' not found");
+                        std::process::exit(1);
+                    }
+                    Err(error) => {
+                        eprintln!("rustkins: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         },
         Command::Secret { command } => match command {
             SecretCommand::Set { data_dir, name } => {

@@ -195,7 +195,8 @@ async fn invalid_jobs_are_rejected_with_400() {
             env: Default::default(),
             secrets: Vec::new(),
             post: Default::default(),
-        },
+              ..Default::default()
+          },
         max_concurrent: None,
         parameters: Vec::new(),
     };

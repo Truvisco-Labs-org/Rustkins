@@ -21,6 +21,7 @@ pub enum CompareOp {
 pub enum Condition {
     Or(Box<Condition>, Box<Condition>),
     And(Box<Condition>, Box<Condition>),
+    Not(Box<Condition>),
     Compare(Operand, CompareOp, Operand),
     Truthy(Operand),
 }
@@ -60,6 +61,7 @@ pub fn evaluate_condition(condition: &Condition, lookup: &dyn Fn(&str) -> Option
         Condition::And(left, right) => {
             evaluate_condition(left, lookup) && evaluate_condition(right, lookup)
         }
+        Condition::Not(inner) => !evaluate_condition(inner, lookup),
         Condition::Compare(left, op, right) => {
             let left = operand_value(left, lookup);
             let right = operand_value(right, lookup);
@@ -127,18 +129,33 @@ impl Parser<'_> {
     }
 
     fn parse_and(&mut self) -> Result<Condition> {
-        let mut left = self.parse_atom()?;
+        let mut left = self.parse_not()?;
         loop {
             self.skip_ws();
             if self.starts_with("&&") {
                 self.pos += 2;
-                let right = self.parse_atom()?;
+                let right = self.parse_not()?;
                 left = Condition::And(Box::new(left), Box::new(right));
             } else {
                 break;
             }
         }
         Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Condition> {
+        self.skip_ws();
+        if self.peek() == Some('!') && !self.starts_with("!=") {
+            self.pos += 1;
+            let inner = self.parse_not()?;
+            return Ok(Condition::Not(Box::new(inner)));
+        }
+        if self.starts_with("not ") || self.starts_with("not(") {
+            self.pos += 3;
+            let inner = self.parse_not()?;
+            return Ok(Condition::Not(Box::new(inner)));
+        }
+        self.parse_atom()
     }
 
     fn parse_atom(&mut self) -> Result<Condition> {
@@ -312,6 +329,26 @@ mod tests {
 
         let escaped = parse_condition("branch == 'it\\'s'").unwrap();
         assert!(evaluate_condition(&escaped, &lookup(&[("branch", "it's")])));
+
+        let negated = parse_condition("!param.FLAG").unwrap();
+        assert!(evaluate_condition(
+            &negated,
+            &lookup(&[("param.FLAG", "false")])
+        ));
+        assert!(!evaluate_condition(
+            &negated,
+            &lookup(&[("param.FLAG", "true")])
+        ));
+        let grouped = parse_condition("!(branch == 'main' && param.FLAG)").unwrap();
+        assert!(evaluate_condition(
+            &grouped,
+            &lookup(&[("branch", "dev"), ("param.FLAG", "true")])
+        ));
+        let double = parse_condition("!!param.FLAG").unwrap();
+        assert!(evaluate_condition(
+            &double,
+            &lookup(&[("param.FLAG", "true")])
+        ));
     }
 
     #[test]

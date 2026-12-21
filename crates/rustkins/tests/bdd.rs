@@ -167,7 +167,8 @@ async fn create_job_with_no_stages(world: &mut ApiWorld, name: String) {
                 env: Default::default(),
                 secrets: Vec::new(),
                 post: Default::default(),
-            },
+                 ..Default::default()
+             },
         )
         .await;
 }

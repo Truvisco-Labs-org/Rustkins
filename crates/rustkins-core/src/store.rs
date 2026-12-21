@@ -191,6 +191,10 @@ impl Store {
         }
         for raw in paths {
             validate_artifact_path(raw)?;
+            if raw.contains(['*', '?']) {
+                archive_glob(workspace, &dest_root, raw)?;
+                continue;
+            }
             let source = workspace.join(raw);
             if !source.exists() {
                 continue;
@@ -212,6 +216,11 @@ impl Store {
     /// Read one archived artifact file. Returns `None` when the file does not exist.
     pub fn read_artifact(&self, job: &str, number: u64, relative: &str) -> Result<Option<Vec<u8>>> {
         validate_artifact_path(relative)?;
+        if relative.contains(['*', '?']) {
+            return Err(RustkinsError::Validation(
+                "artifact path must not contain wildcards".to_owned(),
+            ));
+        }
         let candidate = self.artifacts_dir(job, number).join(relative);
         match fs::symlink_metadata(&candidate) {
             Ok(metadata) if metadata.is_file() => match fs::read(&candidate) {
@@ -224,6 +233,90 @@ impl Store {
             Err(error) => Err(RustkinsError::Io(error)),
         }
     }
+}
+
+/// Copy every workspace file that matches an artifact glob pattern.
+fn archive_glob(workspace: &Path, dest_root: &Path, pattern: &str) -> Result<()> {
+    let segments: Vec<&str> = pattern.split('/').collect();
+    let mut files = Vec::new();
+    collect_relative_files(workspace, workspace, &mut files)?;
+    for relative in files {
+        let path_segments: Vec<&str> = relative.split('/').collect();
+        if path_matches(&segments, &path_segments) {
+            copy_artifact(&workspace.join(&relative), &dest_root.join(&relative))?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_relative_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(RustkinsError::Io(error)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_relative_files(root, &path, files)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push(relative);
+        }
+    }
+    Ok(())
+}
+
+fn path_matches(patterns: &[&str], segments: &[&str]) -> bool {
+    match (patterns.first(), segments.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            path_matches(&patterns[1..], segments)
+                || (!segments.is_empty() && path_matches(patterns, &segments[1..]))
+        }
+        (Some(pattern), Some(segment)) => {
+            segment_matches(pattern, segment) && path_matches(&patterns[1..], &segments[1..])
+        }
+        _ => false,
+    }
+}
+
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![None; text.len() + 1]; pattern.len() + 1];
+    fn go(
+        pattern: &[char],
+        text: &[char],
+        pi: usize,
+        ti: usize,
+        memo: &mut Vec<Vec<Option<bool>>>,
+    ) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let result = if pi == pattern.len() {
+            ti == text.len()
+        } else if pattern[pi] == '*' {
+            go(pattern, text, pi + 1, ti, memo) || (ti < text.len() && go(pattern, text, pi, ti + 1, memo))
+        } else if ti < text.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            go(pattern, text, pi + 1, ti + 1, memo)
+        } else {
+            false
+        };
+        memo[pi][ti] = Some(result);
+        result
+    }
+    go(&pattern, &text, 0, 0, &mut memo)
 }
 
 fn copy_artifact(source: &Path, dest: &Path) -> Result<()> {
@@ -308,14 +401,17 @@ mod tests {
                         timeout_secs: None,
                         retries: 0,
                         when: None,
-                    }],
+                          ..Default::default()
+                      }],
                     parallel: Vec::new(),
-                }],
+                      ..Default::default()
+                  }],
                 artifacts: Vec::new(),
                 env: Default::default(),
                 secrets: Vec::new(),
                 post: Default::default(),
-            },
+                 ..Default::default()
+             },
         )
         .unwrap()
     }
@@ -364,6 +460,40 @@ mod tests {
         assert!(path.exists());
         fs::write(&path, "hello log\n").unwrap();
         assert_eq!(store.read_log("demo", 1).unwrap(), "hello log\n");
+    }
+
+    #[test]
+    fn archives_artifact_globs_and_rejects_glob_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(workspace.join("bin/sub")).unwrap();
+        fs::write(workspace.join("bin/facebook-import-linux-amd64"), b"a").unwrap();
+        fs::write(workspace.join("bin/other"), b"b").unwrap();
+        fs::write(workspace.join("bin/sub/nested.txt"), b"c").unwrap();
+        store
+            .archive_artifacts(
+                "demo",
+                1,
+                &workspace,
+                &[
+                    "bin/facebook-import-*".to_owned(),
+                    "bin/**/*.txt".to_owned(),
+                ],
+            )
+            .unwrap();
+        let files: Vec<_> = store
+            .list_artifacts("demo", 1)
+            .unwrap()
+            .into_iter()
+            .map(|artifact| artifact.path)
+            .collect();
+        assert_eq!(files, ["bin/facebook-import-linux-amd64", "bin/sub/nested.txt"]);
+        assert!(
+            store
+                .read_artifact("demo", 1, "bin/facebook-import-*")
+                .is_err()
+        );
     }
 
     #[test]
