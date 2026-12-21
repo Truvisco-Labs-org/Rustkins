@@ -2223,24 +2223,24 @@ def translate_averto(job_name: str, remote: str | None, branch: str | None) -> P
             "Backend unit tests / build / frontend deploy",
             steps=[
                 _step('echo "[env] job=${JOB_NAME} build=${BUILD_TAG}"'),
-                deploy_step("set -euo pipefail\n./deploy/build.sh"),
+                deploy_step("set -eu\n./deploy/build.sh"),
             ],
         ),
         _stage(
             "Transfer artifacts to web1",
-            steps=[deploy_step("set -euo pipefail\n./deploy/transfer.sh")],
+            steps=[deploy_step("set -eu\n./deploy/transfer.sh")],
         ),
         _stage(
             "Apply database migrations",
-            steps=[deploy_step("set -euo pipefail\n./deploy/migrate.sh")],
+            steps=[deploy_step("set -eu\n./deploy/migrate.sh")],
         ),
         _stage(
             "Activate on web1 (systemd install/restart)",
-            steps=[_step("set -euo pipefail\n./deploy/activate.sh")],
+            steps=[_step("set -eu\n./deploy/activate.sh")],
         ),
         _stage(
             "Health check (prod smoke)",
-            steps=[_step("set -euo pipefail\n./deploy/check.sh")],
+            steps=[_step("set -eu\n./deploy/check.sh")],
         ),
     ]
     post = {
@@ -2263,7 +2263,7 @@ def translate_mauriciootta(job_name: str, remote: str | None, branch: str | None
     ssh_key = "brain-jenkins-private-key"
 
     resolve_env_script = r'''
-set -euo pipefail
+set -eu
 command -v touch >/dev/null 2>&1
 touch "$RUSTKINS_ENV_FILE"
 branch="${BRANCH_NAME:-}"
@@ -2304,7 +2304,7 @@ fi
 '''
 
     provision_db_script = r'''
-set -euo pipefail
+set -eu
 touch "$RUSTKINS_ENV_FILE"
 out="$(./devops/provision-preview-db.sh)"
 while IFS= read -r line; do
@@ -2648,7 +2648,7 @@ def translate_homelab(
     ssh_agent = ["brain-jenkins-private-key"]
 
     build_tools_script = r'''
-set -euo pipefail
+set -eu
 build_one() {
   tool="$1"
   goos="$2"
@@ -2674,7 +2674,7 @@ build_one pg-watcher darwin arm64
 '''
 
     connectivity_script = r'''
-set -euo pipefail
+set -eu
 touch "$RUSTKINS_ENV_FILE"
 reachable=""
 resolved=""
@@ -2712,7 +2712,7 @@ echo "Reachable hosts: $reachable"
 '''
 
     deploy_tools_script = r'''
-set -euo pipefail
+set -eu
 host_reachable() {
   case ",${REACHABLE_HOSTS:-}," in
     *",$1,"*) return 0 ;;
@@ -2814,7 +2814,7 @@ deploy_tool pg-watcher zenbook
 '''
 
     verify_dbtool_script = r'''
-set -euo pipefail
+set -eu
 host_reachable() {
   case ",${REACHABLE_HOSTS:-}," in
     *",$1,"*) return 0 ;;
@@ -2848,7 +2848,7 @@ done
 '''
 
     verify_env_anonymizer_script = r'''
-set -euo pipefail
+set -eu
 host_reachable() {
   case ",${REACHABLE_HOSTS:-}," in
     *",$1,"*) return 0 ;;
@@ -2885,7 +2885,7 @@ done
         var = host.upper() + "_SSH_HOST"
         return textwrap.dedent(
             f'''
-            set -euo pipefail
+            set -eu
             reachable=false
             case ",${{REACHABLE_HOSTS:-}}," in *",{host},"*) reachable=true ;; esac
             if [ "$reachable" != "true" ]; then
@@ -2905,7 +2905,7 @@ done
         raise TranslationError("could not extract Homelab deployment shell scripts")
 
     pg_watcher_script = r'''
-set -euo pipefail
+set -eu
 set +x
 host_reachable() {
   case ",${REACHABLE_HOSTS:-}," in
@@ -3016,7 +3016,7 @@ done
 '''
 
     postgres_nodes_script = r'''
-set -euo pipefail
+set -eu
 pg_enabled="$(printf '%s' "${PG_MULTI_ENABLED:-0}" | tr '[:upper:]' '[:lower:]')"
 case "$pg_enabled" in
   true|1|yes) ;;
@@ -3041,7 +3041,7 @@ ansible-playbook ansible/playbooks/pg_multi.yml --limit "$limit"
 
     n8n_gate = textwrap.dedent(
         r'''
-        set -euo pipefail
+        set -eu
         reachable=false
         case ",${REACHABLE_HOSTS:-}," in *",crash,"*) reachable=true ;; esac
         if [ "$reachable" != "true" ]; then
