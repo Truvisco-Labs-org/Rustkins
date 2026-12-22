@@ -1906,8 +1906,21 @@ def translate_call(call: Call, ctx: TranslateCtx, out: list[dict[str, Any]]) -> 
                 value = eval_const_expr(arg, inner_ctx)
                 if value is None and isinstance(arg, RawExpr):
                     value = evaluate_index_expr(arg.tokens, inner_ctx)
-                if value is None and isinstance(arg, IdentExpr):
-                    value = plain_str(arg) or arg.name
+                if value is None and isinstance(arg, (IdentExpr, RawExpr)):
+                    if isinstance(arg, IdentExpr):
+                        arg_name = arg.name
+                    else:
+                        arg_text = render_expr_text(arg.tokens).strip()
+                        arg_name = arg_text if re.fullmatch(r"[A-Za-z_]\w*", arg_text) else None
+                    if arg_name is not None:
+                        if arg_name in inner_ctx.env:
+                            value = inner_ctx.env[arg_name]
+                        elif lookup_local(arg_name, inner_ctx) is not None:
+                            value = lookup_local(arg_name, inner_ctx)
+                        elif any(re.match(rf"export {re.escape(arg_name)}=", item) for item in inner_ctx.dynamic_env):
+                            value = "${" + arg_name + "}"
+                        else:
+                            value = plain_str(arg) or arg_name
                 if value is None:
                     value = str_value(arg, inner_ctx)
             inner_ctx.locals[param] = value
