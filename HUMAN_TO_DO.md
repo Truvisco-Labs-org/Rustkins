@@ -48,6 +48,6 @@ Updated: 2026-12-22
 
 ## Fixed
 
-- The Rustkins container now has `ansible` and `ansible-playbook`; the Dockerfile installs `ansible`.
+- The Rustkins container now has `ansible`, `ansible-playbook`, `python`, Playwright Chromium runtime libraries, and the Docker `buildx` plugin; the Dockerfile installs them.
 - The importer now handles static env values in double-quoted shell steps, helper function env arguments, map `.get(..., default)`, and Linux-only iOS conditions.
 - Updated stored jobs from the latest Jenkinsfiles, removing stale `test-database-url-shipwright` and `web1-ssh` requirements.
