@@ -500,9 +500,10 @@ docker run --rm -p 18021:18021 -v rustkins-data:/data \
 ```
 
 The image runs as a non-root user `rustkins`, stores data in `/data`, exposes
-port 18021 and includes Git, OpenSSH client tools, Node.js 22 with npm/npx,
-Go 1.25.1, gcc, curl, jq, OpenSSL and PostgreSQL client tools (`psql` and
-`pg_dump`) for Jenkins-compatible pipelines. The default command is
+port 18021 and includes Git, OpenSSH client tools, rsync, Docker CLI with the
+Compose plugin, etcdctl, make, Python 3, PHP 8.2 with common extensions,
+Node.js 22 with npm/npx, Go 1.25.1, gcc, curl, jq, OpenSSL and PostgreSQL
+client tools (`psql` and `pg_dump`) for Jenkins-compatible pipelines. The default command is
 `serve --host 0.0.0.0 --port 18021 --data-dir /data`. Without a token, Google
 OAuth or `--allow-anonymous true`, the server refuses to bind `0.0.0.0`.
 

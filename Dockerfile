@@ -18,20 +18,45 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        etcd-client \
         gcc \
         git \
         jq \
         libc6-dev \
         libstdc++6 \
+        make \
         openssh-client \
         openssl \
+        php-bcmath \
+        php-cli \
+        php-curl \
+        php-intl \
+        php-mbstring \
+        php-mysql \
+        php-xml \
+        php-zip \
         postgresql-client \
+        python3 \
+        rsync \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 rustkins \
     && groupadd --gid 1000 runner \
+    && groupadd --gid 968 docker \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /data/home --shell /bin/bash runner \
-    && mkdir -p /data /data/home \
-    && chown rustkins:rustkins /data /data/home
+    && usermod -aG docker rustkins \
+    && usermod -aG docker runner \
+    && mkdir -p /data /data/home /etc/etcd /var/www/vhosts/dellsdancecenter.com /usr/local/lib/docker/cli-plugins \
+    && chown rustkins:rustkins /data /data/home \
+    && chown 1000:1000 /var/www/vhosts/dellsdancecenter.com
+
+ARG DOCKER_VERSION=29.10.2
+ARG COMPOSE_VERSION=v5.8.1
+RUN curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
+        | tar -xz --strip-components=1 -C /usr/local/bin docker/docker \
+    && curl -fsSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-x86_64" \
+        -o /usr/local/lib/docker/cli-plugins/docker-compose \
+    && chmod +x /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose \
+    && ln -sf bash /bin/sh
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
