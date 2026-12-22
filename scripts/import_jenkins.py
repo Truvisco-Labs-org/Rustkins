@@ -2240,7 +2240,12 @@ def translate_averto(job_name: str, remote: str | None, branch: str | None) -> P
         ),
         _stage(
             "Health check (prod smoke)",
-            steps=[_step("set -eu\n./deploy/check.sh")],
+            steps=[
+                _step(
+                    "set -eu\n./deploy/check.sh",
+                    credentials=[_cred("prod-backend-origin-averto", "BACKEND_ORIGIN")],
+                )
+            ],
         ),
     ]
     post = {

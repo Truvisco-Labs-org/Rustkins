@@ -116,6 +116,20 @@ class ImporterShellCompatibilityTests(unittest.TestCase):
         result = import_jenkins.translate_averto("Averto", None, "main")
         self.assert_posix_sh_steps(result.job)
 
+    def test_averto_health_check_binds_backend_origin(self) -> None:
+        result = import_jenkins.translate_averto("Averto", None, "main")
+        stages = {stage["name"]: stage for stage in result.job["pipeline"]["stages"]}
+        step = stages["Health check (prod smoke)"]["steps"][0]
+        self.assertEqual(
+            step.get("credentials"),
+            [
+                {
+                    "id": "prod-backend-origin-averto",
+                    "env": "BACKEND_ORIGIN",
+                }
+            ],
+        )
+
     def test_homelab_inline_steps_are_posix_sh_compatible(self) -> None:
         job = homelab_job()
         self.assert_posix_sh_steps(job)
