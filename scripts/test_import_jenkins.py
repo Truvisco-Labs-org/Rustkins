@@ -272,6 +272,34 @@ def deployToHost(sshConnection, deployBasePath, timestamp) {
         scripts = list(iter_sh_steps(result.job))
         self.assertTrue(any("cd /deploy/app/releases/${TIMESTAMP}" in s for s in scripts), scripts)
 
+    def test_static_env_in_double_quoted_sh_is_inlined(self) -> None:
+        jenkinsfile = r"""pipeline {
+  agent any
+  environment {
+    DEPLOY_HOST = 'grimlock@web1'
+    DEPLOY_DIR = '/srv/app'
+    DATABASE_URL = credentials('database-url-app')
+  }
+  stages {
+    stage('Deploy') {
+      steps {
+        sh "ssh ${DEPLOY_HOST} 'mkdir -p ${DEPLOY_DIR}'"
+        sh "printf '%s' \"${DATABASE_URL}\""
+      }
+    }
+  }
+}
+"""
+        program = import_jenkins.parse_jenkinsfile(jenkinsfile)
+        result = import_jenkins.translate_program(program, "deploy", None, None, None)
+        steps = result.job["pipeline"]["stages"][0]["steps"]
+        self.assertEqual(steps[0]["sh"], "ssh grimlock@web1 'mkdir -p /srv/app'")
+        self.assertIn("${DATABASE_URL}", steps[1]["sh"])
+        self.assertEqual(
+            result.job["pipeline"]["credentials"]["DATABASE_URL"],
+            "database-url-app",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

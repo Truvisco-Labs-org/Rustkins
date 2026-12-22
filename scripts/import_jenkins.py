@@ -842,9 +842,13 @@ def resolve_interpolation(inner: str, ctx: TranslateCtx, for_echo: bool, in_doub
             return "true" if local else "false"
         if isinstance(local, (int, float)):
             return str(local)
+        if inner in ctx.env:
+            return ctx.env[inner]
         return "${" + inner + "}"
     m = re.fullmatch(r"(?:env|params)\.([A-Za-z_]\w*)", inner)
     if m:
+        if inner.startswith("env.") and m.group(1) in ctx.env:
+            return ctx.env[m.group(1)]
         return "${" + m.group(1) + "}"
     # map access like HOST_SSH_PORTS[host] etc. -> shell variable fallback
     if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", inner):
