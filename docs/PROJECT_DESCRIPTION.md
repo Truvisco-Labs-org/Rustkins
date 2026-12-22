@@ -22,7 +22,7 @@ Rustkins is a small, self-hosted continuous integration (CI) server written in R
 
 - **Persistence and restart recovery.** Jobs, builds, logs, artifacts, tokens, secrets, and credentials live in the data directory. Running builds are marked failed after a controller restart or shutdown; queued builds resume after restart.
 
-- **Operations endpoints and packaging.** The server exposes `/healthz`, `/api/version`, `/metrics` in Prometheus format, and `/api/queue`. It reads a JSON config file and CLI flags. The repo includes a non-root Dockerfile, a systemd unit, launchd plist, nginx virtual-host examples, and Jenkinsfile import and refresh scripts (`scripts/import_jenkins.py`, `scripts/refresh_jobs.py`).
+- **Operations endpoints and packaging.** The server exposes `/healthz`, `/api/version`, `/metrics` in Prometheus format, and `/api/queue`. It reads a JSON config file and CLI flags. The repo includes a non-root Dockerfile, a systemd unit, launchd plist, nginx virtual-host examples, a zenbook container setup with binary hot reload (`scripts/build_binary.sh`, `packaging/zenbook-container.sh`), and Jenkinsfile import and refresh scripts (`scripts/import_jenkins.py`, `scripts/refresh_jobs.py`).
 
 - **Automated tests.** Unit tests cover pipeline validation, conditions, secrets, queues, storage, and config. Integration tests start a real server and test the API, UI, auth, OAuth with a mock provider, Git, artifacts, and operations. Cucumber BDD tests cover job management, pipeline execution, and the build queue.
 

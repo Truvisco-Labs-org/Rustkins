@@ -557,6 +557,16 @@ On macOS book16, Rustkins runs as the user LaunchAgent
 new binary. On book14, the LaunchAgent PATH puts `~/.local/bin` before
 `/opt/homebrew/bin` so jobs use the working `node` and `npm` there.
 
+On zenbook, Rustkins runs as Docker container `rustkins` with host networking
+and the data directory in `~/Work/Rustkins/rustkins-data`. The container runs
+`packaging/rustkins-watch-entrypoint.py` and executes
+`~/.local/share/rustkins/bin/rustkins`. Build and install a new binary with
+`scripts/build_binary.sh`; the running container detects the new binary
+within a few seconds, stops the old server cleanly and starts the new one
+without recreating the container. `packaging/zenbook-container.sh` recreates
+the container with the same mounts, Google OAuth environment file and binary
+hot reload.
+
 ## Data directory
 
 ```text

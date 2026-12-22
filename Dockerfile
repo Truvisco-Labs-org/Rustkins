@@ -13,6 +13,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release -p rustkins
 
+FROM scratch AS binary
+COPY --from=build /src/target/release/rustkins /rustkins
+
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
