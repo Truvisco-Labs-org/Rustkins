@@ -27,6 +27,30 @@ def iter_sh_steps(value: object):
             yield from iter_sh_steps(child)
 
 
+def homelab_job() -> dict:
+    stage_names = [
+        "Test",
+        "Build Backend",
+        "Install publicip timer on crash",
+        "Deploy nginx-watcher to crash",
+        "Deploy wildcard nginx and DNS updater to book14",
+        "Deploy wildcard nginx to book16",
+        "Deploy Backend to crash",
+        "Deploy n8n to crash",
+        "Ensure Production DNS",
+        "Deploy Frontend to Cloudflare",
+    ]
+    body = "\n".join(
+        f"    stage('{name}') {{\n      steps {{ sh 'echo {index}' }}\n    }}"
+        for index, name in enumerate(stage_names)
+    )
+    jenkinsfile = f"pipeline {{\n  agent any\n  stages {{\n{body}\n  }}\n}}\n"
+    program = import_jenkins.parse_jenkinsfile(jenkinsfile)
+    return import_jenkins.translate_homelab(
+        program, "homelab", "git@example/homelab.git", "master"
+    ).job
+
+
 class ImporterShellCompatibilityTests(unittest.TestCase):
     def assert_posix_sh_steps(self, job: dict) -> None:
         scripts = list(iter_sh_steps(job))
@@ -91,6 +115,49 @@ class ImporterShellCompatibilityTests(unittest.TestCase):
     def test_averto_inline_steps_are_posix_sh_compatible(self) -> None:
         result = import_jenkins.translate_averto("Averto", None, "main")
         self.assert_posix_sh_steps(result.job)
+
+    def test_homelab_inline_steps_are_posix_sh_compatible(self) -> None:
+        job = homelab_job()
+        self.assert_posix_sh_steps(job)
+        stages = {stage["name"]: stage for stage in job["pipeline"]["stages"]}
+        generated_stage_names = [
+            "Build Tools",
+            "Check Host Connectivity",
+            "Deploy Tools",
+            "Verify dbtool",
+            "Verify env-anonymizer",
+            "Deploy wildcard nginx and DNS updater to book14",
+            "Deploy wildcard nginx to book16",
+            "Deploy pg-watcher to postgres nodes",
+            "Deploy n8n to crash",
+            "Deploy PostgreSQL Nodes",
+        ]
+        for stage_name in generated_stage_names:
+            script = stages[stage_name]["steps"][0]["sh"]
+            self.assertEqual(script.strip().splitlines()[0], "set -eu")
+
+    def test_generated_homelab_gate_steps_run_under_bin_sh(self) -> None:
+        stages = {stage["name"]: stage for stage in homelab_job()["pipeline"]["stages"]}
+        cases = {
+            "Deploy wildcard nginx and DNS updater to book14":
+                "Skipping book14 deployment (unreachable)",
+            "Deploy wildcard nginx to book16":
+                "Skipping book16 deployment (unreachable)",
+            "Deploy n8n to crash":
+                "Skipping n8n deployment (crash unreachable)",
+            "Deploy PostgreSQL Nodes":
+                "PostgreSQL multi-node deployment is disabled",
+        }
+        for stage_name, expected in cases.items():
+            script = stages[stage_name]["steps"][0]["sh"]
+            proc = subprocess.run(
+                ["/bin/sh", "-c", script],
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(expected, proc.stdout)
 
 
 if __name__ == "__main__":
