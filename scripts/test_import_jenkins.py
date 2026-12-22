@@ -245,6 +245,33 @@ pipeline {
         self.assertEqual(darwin.get("when"), "'Linux' == 'Darwin'")
         self.assertEqual(other.get("when"), "!('Linux' == 'Darwin')")
 
+    def test_helper_env_argument_resolves_to_constant(self) -> None:
+        jenkinsfile = r"""pipeline {
+  agent any
+  environment {
+    DEPLOY_PATH = '/deploy/app/'
+    TIMESTAMP = new Date().format("yyyyMMddHHmmss")
+  }
+  stages {
+    stage('Deploy') {
+      steps {
+        script {
+          deployToHost('brain', DEPLOY_PATH, TIMESTAMP)
+        }
+      }
+    }
+  }
+}
+def deployToHost(sshConnection, deployBasePath, timestamp) {
+  def deploymentPath = "${deployBasePath}releases/${timestamp}"
+  sh "ssh ${sshConnection} 'cd ${deploymentPath}'"
+}
+"""
+        program = import_jenkins.parse_jenkinsfile(jenkinsfile)
+        result = import_jenkins.translate_program(program, "deploy", None, None, None)
+        scripts = list(iter_sh_steps(result.job))
+        self.assertTrue(any("cd /deploy/app/releases/${TIMESTAMP}" in s for s in scripts), scripts)
+
 
 if __name__ == "__main__":
     unittest.main()
