@@ -38,6 +38,7 @@ RUN apt-get update \
         php-zip \
         postgresql-client \
         python3 \
+        python-is-python3 \
         rsync \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 rustkins \
