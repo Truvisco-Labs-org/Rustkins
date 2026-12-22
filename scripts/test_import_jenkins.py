@@ -195,18 +195,17 @@ class ImporterShellCompatibilityTests(unittest.TestCase):
             self.assertIn(expected, proc.stdout)
 
     def test_map_get_identifier_default_falls_back_to_local_value(self) -> None:
-        jenkinsfile = r"""pipeline {
+        jenkinsfile = r"""def HOSTS = ['book14': '10.0.0.14']
+def TARGETS = ['book14', 'newbox']
+pipeline {
   agent any
-  environment {
-    HOSTS = ['book14': '10.0.0.14']
-    TARGETS = ['book14', 'newbox']
-  }
   stages {
     stage('Deploy') {
       steps {
         script {
           for (host in TARGETS) {
-            sh "echo ${HOSTS.get(host, host)}"
+            def sshHost = HOSTS.get(host, host)
+            sh "echo ${sshHost}"
           }
         }
       }
