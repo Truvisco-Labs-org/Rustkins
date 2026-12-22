@@ -351,6 +351,18 @@ post:
   `scripts/import_jenkins.py import-all` reads Jenkins job metadata and
   Jenkinsfiles and writes job definitions. Jobs 7 (Averto), 32 (Homelab) and
   35 (MauricioOtta) have job-specific translations; job 48 has a brace repair.
+- `scripts/refresh_jobs.py` refreshes each stored job in `rustkins-data/jobs`
+  from the latest Jenkinsfile on its repository branch. It reads the git URL
+  and branch from the stored job, fetches the Jenkinsfile into a temporary git
+  cache, applies the same job-specific translations, keeps the stored
+  description and checkout credential (and fills the default credential for the
+  repository host when none is stored), and writes only jobs that changed.
+  Freestyle jobs imported from Jenkins XML are skipped. Use `--dry-run` to
+  preview changes, or `--check` to exit non-zero when any job would change.
+  `--only JOB` limits a run to named jobs. Add `--api-url
+  http://127.0.0.1:18021` (and `--api-token-file` or `RUSTKINS_API_TOKEN` when
+  authentication is on) to update the running server. The script exits non-zero
+  when any job fails.
 
 ## HTTP API
 
