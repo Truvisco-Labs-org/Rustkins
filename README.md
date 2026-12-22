@@ -565,7 +565,8 @@ and the data directory in `~/Work/Rustkins/rustkins-data`. The container runs
 within a few seconds, stops the old server cleanly and starts the new one
 without recreating the container. `packaging/zenbook-container.sh` recreates
 the container with the same mounts, Google OAuth environment file and binary
-hot reload.
+hot reload. Changes to runtime tools in the `Dockerfile` still need
+`docker build -t rustkins:local .` and `packaging/zenbook-container.sh`.
 
 ## Data directory
 
@@ -605,6 +606,10 @@ cargo test --workspace
   `tests/ops.rs` also checks CLI error exits.
 - **BDD tests** (`crates/rustkins/tests/bdd.rs`): Cucumber scenarios from
   `crates/rustkins/tests/features/*.feature` run against a live server.
+- **Script tests** (`scripts/test_*.py`): `python3 -m unittest
+  scripts/test_hot_reload.py scripts/test_import_jenkins.py
+  scripts/test_refresh_jobs.py` covers the hot-reload entrypoint and the
+  Jenkinsfile import and refresh scripts.
 
 The shell tests use POSIX commands, so run the full suite on Linux or macOS.
 The runner has a `cfg(windows)` test for `cmd /C`; it compiles and runs only on
@@ -615,7 +620,9 @@ Windows.
 ```text
 crates/rustkins-core/   model, pipeline, condition, secrets, store, runner, controller
 crates/rustkins/        HTTP API, web UI, CLI server binary, integration + BDD tests
-packaging/              example config and systemd unit
+packaging/              example config, systemd unit, launchd plist, nginx vhost,
+                        zenbook container script and hot-reload entrypoint
+scripts/                Jenkinsfile import and refresh scripts, binary build script
 Dockerfile              multi-stage container image
 ```
 

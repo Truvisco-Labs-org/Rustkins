@@ -8,7 +8,7 @@ import sys
 import time
 
 BIN = os.path.join(os.environ.get("RUSTKINS_BIN_DIR", "/opt/rustkins/bin"), "rustkins")
-POLL_SECONDS = 2.0
+POLL_SECONDS = float(os.environ.get("RUSTKINS_WATCH_POLL", "2.0"))
 
 
 def fingerprint():

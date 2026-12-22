@@ -9,8 +9,8 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 docker buildx build --target binary --output "type=local,dest=$tmp" "$repo_dir"
 
-if [ ! -x "$tmp/rustkins" ]; then
-    echo "build_binary: build did not produce a rustkins binary" >&2
+if [ ! -x "$tmp/rustkins" ] || ! "$tmp/rustkins" --version >/dev/null 2>&1; then
+    echo "build_binary: build did not produce a runnable rustkins binary" >&2
     exit 1
 fi
 
