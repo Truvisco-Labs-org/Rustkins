@@ -150,6 +150,27 @@ class ImporterShellCompatibilityTests(unittest.TestCase):
             script = stages[stage_name]["steps"][0]["sh"]
             self.assertEqual(script.strip().splitlines()[0], "set -eu")
 
+    def test_triple_single_sh_preserves_escaped_quotes_and_dollars(self) -> None:
+        jenkinsfile = r"""pipeline {
+  agent any
+  stages {
+    stage('Deploy') {
+      steps {
+        sh '''
+          if [ \"\$healthy\" != true ]; then
+            exit 1
+          fi
+        '''
+      }
+    }
+  }
+}
+"""
+        program = import_jenkins.parse_jenkinsfile(jenkinsfile)
+        result = import_jenkins.translate_program(program, "deploy", None, None, None)
+        script = result.job["pipeline"]["stages"][0]["steps"][0]["sh"]
+        self.assertIn(r'if [ \"\$healthy\" != true ]; then', script)
+
     def test_generated_homelab_gate_steps_run_under_bin_sh(self) -> None:
         stages = {stage["name"]: stage for stage in homelab_job()["pipeline"]["stages"]}
         cases = {
@@ -172,6 +193,58 @@ class ImporterShellCompatibilityTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(expected, proc.stdout)
+
+    def test_map_get_identifier_default_falls_back_to_local_value(self) -> None:
+        jenkinsfile = r"""pipeline {
+  agent any
+  environment {
+    HOSTS = ['book14': '10.0.0.14']
+    TARGETS = ['book14', 'newbox']
+  }
+  stages {
+    stage('Deploy') {
+      steps {
+        script {
+          for (host in TARGETS) {
+            sh "echo ${HOSTS.get(host, host)}"
+          }
+        }
+      }
+    }
+  }
+}
+"""
+        program = import_jenkins.parse_jenkinsfile(jenkinsfile)
+        result = import_jenkins.translate_program(program, "deploy", None, None, None)
+        scripts = [s for s in iter_sh_steps(result.job)]
+        self.assertTrue(any("echo 10.0.0.14" in s for s in scripts), scripts)
+        self.assertTrue(any("echo newbox" in s for s in scripts), scripts)
+
+    def test_uname_condition_is_evaluated_for_linux_agent(self) -> None:
+        jenkinsfile = r"""pipeline {
+  agent any
+  stages {
+    stage('Unsigned iOS artifact') {
+      steps {
+        script {
+          if (sh(script: 'uname -s', returnStdout: true).trim() == 'Darwin') {
+            sh 'echo darwin'
+          } else {
+            sh 'echo other'
+          }
+        }
+      }
+    }
+  }
+}
+"""
+        program = import_jenkins.parse_jenkinsfile(jenkinsfile)
+        result = import_jenkins.translate_program(program, "deploy", None, None, None)
+        steps = result.job["pipeline"]["stages"][0]["steps"]
+        darwin = [s for s in steps if s.get("sh") == "echo darwin"][0]
+        other = [s for s in steps if s.get("sh") == "echo other"][0]
+        self.assertEqual(darwin.get("when"), "'Linux' == 'Darwin'")
+        self.assertEqual(other.get("when"), "!('Linux' == 'Darwin')")
 
 
 if __name__ == "__main__":

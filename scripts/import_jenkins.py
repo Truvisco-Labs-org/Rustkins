@@ -790,15 +790,18 @@ def interpolate_to_shell(expr: StrExpr, ctx: TranslateCtx, for_echo: bool, in_do
         c = raw[i]
         if c == "\\" and i + 1 < n:
             nxt = raw[i + 1]
+            literal_string = kind in ("s", "ts")
             if nxt == "$":
-                out.append("\\$" if (for_echo and in_double_quote) else "$")
+                out.append("\\$" if (literal_string or (for_echo and in_double_quote)) else "$")
             elif nxt == "n":
                 out.append("\n")
             elif nxt == "t":
                 out.append("\t")
             elif nxt == "r":
                 out.append("\r")
-            elif nxt in ("\\", "'", '"'):
+            elif nxt == '"':
+                out.append('\\"' if literal_string else '"')
+            elif nxt in ("\\", "'"):
                 out.append(nxt)
             else:
                 out.append("\\" + nxt)
@@ -895,6 +898,22 @@ def tokens_to_condition(toks: list[Token], ctx: TranslateCtx) -> str:
     # drop leading return
     if toks and toks[0].kind == "id" and toks[0].value == "return":
         toks = toks[1:]
+    # Resolve loop/local constants so conditions do not depend on unknown runtime variables.
+    resolved: list[Token] = []
+    prev: Token | None = None
+    for idx, tok in enumerate(toks):
+        if tok.kind == "id" and not (prev and prev.kind == "op" and prev.value in (".", "?.")):
+            following = toks[idx + 1] if idx + 1 < len(toks) else None
+            if not (following and following.kind == "op" and following.value == "("):
+                local = lookup_local(tok.value, ctx)
+                if isinstance(local, str):
+                    escaped = local.replace("\\", "\\\\").replace("'", "\\'")
+                    tok = Token("str", ("s", escaped), tok.line)
+                elif isinstance(local, bool):
+                    tok = Token("id", "true" if local else "false", tok.line)
+        resolved.append(tok)
+        prev = tok
+    toks = resolved
     text = render_expr_text(toks)
     text = text.strip()
     # sh(script: 'command -v xxx ...', returnStatus: true) == 0
@@ -902,7 +921,10 @@ def tokens_to_condition(toks: list[Token], ctx: TranslateCtx) -> str:
     if m:
         present = shutil.which(m.group(1)) is not None
         return "'true'" if present else "'false'"
-    # sh(returnStdout...) comparisons not supported
+    # sh(returnStdout...) comparisons not supported except host OS checks.
+    m = re.search(r"sh\s*\(\s*script\s*:\s*['\"]uname\s+-s['\"].*?\)\s*(?:\.trim\(\))?\s*==\s*['\"]([^'\"]+)['\"]", text)
+    if m:
+        return "'Linux' == '" + m.group(1) + "'"
     # safe navigation .trim()
     text = re.sub(r"\?\.\s*trim\s*\(\s*\)", "", text)
     text = text.replace("?.", ".")
@@ -1664,6 +1686,17 @@ def evaluate_index_expr(tokens: list[Token], ctx: TranslateCtx) -> Any:
         if isinstance(base, dict):
             return base.get(key, m.group(3))
         return m.group(3)
+    m = re.fullmatch(r"([A-Za-z_]\w*)\.get\s*\(\s*([^,]+?)\s*,\s*([A-Za-z_]\w*)\s*\)", text)
+    if m:
+        base = lookup_local(m.group(1), ctx)
+        key_raw = m.group(2).strip()
+        key = decode_escapes(key_raw[1:-1]) if key_raw[:1] in "'\"" and key_raw[-1:] == key_raw[:1] else lookup_local(key_raw, ctx)
+        default = lookup_local(m.group(3), ctx)
+        if default is None:
+            default = m.group(3)
+        if isinstance(base, dict):
+            return base.get(key, default)
+        return default
     m = re.fullmatch(r"([A-Za-z_]\w*)", text)
     if m:
         return lookup_local(m.group(1), ctx)
