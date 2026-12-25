@@ -18,7 +18,7 @@ Rustkins is a small, self-hosted continuous integration (CI) server written in R
 
 - **Secrets and credentials.** Pipeline secrets, API tokens, and credentials (`secret-text`, `secret-file`, `username-password`, `ssh-private-key`) are stored on disk with restricted permissions. Steps bind credentials explicitly, can mark bindings optional, and can use dynamic ids from parameters or env values. `credential scan` reports which ids jobs need and whether they are stored.
 
-- **Authentication and access control.** Optional API tokens have `read` or `write` roles and are stored as hashes. Browser sessions use HttpOnly cookies. Optional Google OAuth sign-in is restricted to one verified email. Non-local addresses are refused when no auth is configured unless explicitly allowed.
+- **Authentication and access control.** Optional API tokens have `read` or `write` roles and are stored as hashes. Browser sessions use HttpOnly cookies, last 4 hours, and survive server restarts until they expire. Optional Google OAuth sign-in is restricted to one verified email. Non-local addresses are refused when no auth is configured unless explicitly allowed.
 
 - **Persistence and restart recovery.** Jobs, builds, logs, artifacts, tokens, secrets, and credentials live in the data directory. Running builds are marked failed after a controller restart or shutdown; queued builds resume after restart.
 

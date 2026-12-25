@@ -51,7 +51,8 @@ authentication, Git integration, artifacts, retention and operational tooling.
 - Health (`/healthz`), version (`/api/version`) and Prometheus metrics
   (`/metrics`) endpoints.
 - Optional API tokens with `read` and `write` roles. Browser login uses an
-  HttpOnly session cookie. API clients use `Authorization: Bearer <token>`.
+  HttpOnly session cookie that lasts 4 hours. API clients use
+  `Authorization: Bearer <token>`.
 - Optional Google OAuth browser sign-in, restricted to one verified email
   (`mauriciootta@gmail.com` by default; set `google_allowed_email` or
   `RUSTKINS_GOOGLE_ALLOWED_EMAIL` to change it).
@@ -456,8 +457,10 @@ values are validated before the server starts.
 - Google returns to `/auth/google/callback`. Rustkins checks a random `state`
   value tied to an HttpOnly cookie, exchanges the code with PKCE `S256`, checks
   the verified email, then creates a write-role browser session.
-- Browser sessions use an HttpOnly `SameSite=Lax` cookie. The cookie has `Secure`
-  when the configured redirect URL uses `https://`. Sessions live in memory.
+- Browser sessions use an HttpOnly `SameSite=Lax` cookie with `Max-Age=14400`.
+  The cookie has `Secure` when the configured redirect URL uses `https://`.
+  Sessions last 4 hours and are saved in `<data-dir>/sessions.json`, so active
+  logins survive a server restart.
 - Client IDs and secrets are not written to the data directory. The client
   secret is redacted from debug output.
 - A non-local listen address (for example `0.0.0.0`) is allowed without API
@@ -481,7 +484,8 @@ The token value is printed once. Only its SHA-256 hash is stored in
   builds and change other state.
 - API clients send `Authorization: Bearer <token>`.
 - Browsers open `/login`, paste a token, and get an HttpOnly `SameSite=Lax`
-  session cookie. `/logout` clears it. Sessions live in memory.
+  session cookie that lasts 4 hours. `/logout` clears it. Sessions are saved in
+  `<data-dir>/sessions.json`, so active logins survive a server restart.
 - A server with auth on requires auth on every route except `/healthz`,
   `/login`, `/logout`, `/auth/google`, `/auth/google/callback` and
   `/webhooks/git`. Token revokes take effect immediately.
@@ -580,6 +584,7 @@ hot reload. Changes to runtime tools in the `Dockerfile` still need
   tokens.json
   secrets.json
   credentials.json
+  sessions.json
   webhook_secret
 ```
 

@@ -201,6 +201,7 @@ async fn browser_login_sessions_enforce_roles_and_csrf_and_logout() {
     assert!(set_cookie.contains("rustkins_session="), "{set_cookie}");
     assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
     assert!(set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+    assert!(set_cookie.contains("Max-Age=14400"), "{set_cookie}");
     let read_cookie = set_cookie.split(';').next().unwrap().to_owned();
 
     let home = http
@@ -470,6 +471,54 @@ async fn token_login_and_logout_cookies_are_secure_behind_https_proxy() {
         .unwrap()
         .to_owned();
     assert!(!cookie.contains("Secure"), "{cookie}");
+    assert!(cookie.contains("Max-Age=14400"), "{cookie}");
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn browser_sessions_survive_server_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = TokenStore::new(tmp.path())
+        .create("writer", Role::Write)
+        .unwrap();
+    let server = spawn_server(Config::new(tmp.path()).with_executors(1))
+        .await
+        .unwrap();
+    let base = server.url();
+    let http = client();
+
+    let response = http
+        .post(format!("{base}/login"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("token={}&next=%2F", token.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let set_cookie = response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(set_cookie.contains("Max-Age=14400"), "{set_cookie}");
+    let cookie = set_cookie.split(';').next().unwrap().to_owned();
+    assert!(tmp.path().join("sessions.json").exists());
+    server.shutdown().await;
+
+    // A new server on the same data directory keeps the login session.
+    let server = spawn_server(Config::new(tmp.path()).with_executors(1))
+        .await
+        .unwrap();
+    let base = server.url();
+    let response = http
+        .get(format!("{base}/api/jobs"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     server.shutdown().await;
 }

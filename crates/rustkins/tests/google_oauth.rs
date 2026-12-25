@@ -436,6 +436,7 @@ async fn google_oauth_restricts_login_to_allowlisted_verified_email() {
         .unwrap();
     assert!(session_header.contains("HttpOnly"), "{session_header}");
     assert!(session_header.contains("SameSite=Lax"), "{session_header}");
+    assert!(session_header.contains("Max-Age=14400"), "{session_header}");
     {
         let state = mock.state.lock().unwrap();
         assert_eq!(state.token_requests, 1);

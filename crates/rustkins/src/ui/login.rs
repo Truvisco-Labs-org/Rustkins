@@ -6,7 +6,8 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::auth::{
-    OAUTH_STATE_COOKIE, SESSION_COOKIE, cookie_value, percent_encode, session_cookie,
+    OAUTH_STATE_COOKIE, SESSION_COOKIE, SESSION_TTL_SECS, cookie_value, percent_encode,
+    session_cookie,
 };
 use crate::google::GoogleAuthError;
 
@@ -178,7 +179,9 @@ pub(super) async fn login_form(
     } else {
         ""
     };
-    let cookie = format!("{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/{secure}");
+    let cookie = format!(
+        "{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
+    );
     (
         StatusCode::SEE_OTHER,
         [(header::LOCATION, next), (header::SET_COOKIE, cookie)],
@@ -312,8 +315,9 @@ pub(super) async fn google_callback(
     };
     match state.auth.finish_google_login(&code, &pending).await {
         Ok((session_id, next)) => {
-            let session_cookie =
-                format!("{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/{secure}");
+            let session_cookie = format!(
+                "{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
+            );
             let mut out_headers = HeaderMap::new();
             out_headers.insert(
                 header::LOCATION,
