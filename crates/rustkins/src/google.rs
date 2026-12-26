@@ -241,7 +241,15 @@ pub(crate) async fn exchange_google_code(
         .map_err(|error| format!("token request failed: {error}"))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("token endpoint returned HTTP {status}"));
+        let body = response.text().await.unwrap_or_default();
+        let provider_error = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value["error"].as_str().map(str::to_owned))
+            .filter(|code| !code.is_empty());
+        return Err(match provider_error {
+            Some(code) => format!("token endpoint returned HTTP {status} (error: {code})"),
+            None => format!("token endpoint returned HTTP {status}"),
+        });
     }
     let body: serde_json::Value = response
         .json()

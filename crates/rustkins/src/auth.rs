@@ -68,6 +68,19 @@ pub(crate) struct PendingOAuth {
     pub(crate) expires_at: Instant,
 }
 
+/// Why a Google OAuth callback state was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoogleStateError {
+    /// The browser did not send the state cookie.
+    MissingCookie,
+    /// The state parameter is malformed or differs from the cookie.
+    Mismatch,
+    /// No pending sign-in matches this state (unknown or already used).
+    Unknown,
+    /// The pending sign-in is older than the state lifetime.
+    Expired,
+}
+
 /// True when API tokens or Google OAuth turn authentication on.
 /// A token read error fails closed.
 pub(crate) fn auth_ready(data_dir: &Path, google_oauth: Option<&GoogleOAuthConfig>) -> bool {
@@ -267,24 +280,35 @@ impl Auth {
         &self,
         state: &str,
         state_cookie: Option<&str>,
-    ) -> Option<PendingOAuth> {
-        let inner = self.inner.as_ref()?;
-        inner.google_oauth.as_ref()?;
-        if state.is_empty() || state.len() > 128 {
-            return None;
+    ) -> Result<PendingOAuth, GoogleStateError> {
+        let Some(inner) = self.inner.as_ref() else {
+            return Err(GoogleStateError::Unknown);
+        };
+        if inner.google_oauth.is_none() {
+            return Err(GoogleStateError::Unknown);
         }
-        let cookie = state_cookie?;
-        if !constant_time_eq(state.as_bytes(), cookie.as_bytes()) {
-            return None;
+        let Some(cookie) = state_cookie else {
+            return Err(GoogleStateError::MissingCookie);
+        };
+        if state.is_empty()
+            || state.len() > 128
+            || !constant_time_eq(state.as_bytes(), cookie.as_bytes())
+        {
+            return Err(GoogleStateError::Mismatch);
         }
-        let pending = {
-            let mut states = inner.oauth_states.lock().expect("oauth state lock poisoned");
-            states.remove(state)?
+        let Some(pending) = ({
+            let mut states = inner
+                .oauth_states
+                .lock()
+                .expect("oauth state lock poisoned");
+            states.remove(state)
+        }) else {
+            return Err(GoogleStateError::Unknown);
         };
         if pending.expires_at <= Instant::now() {
-            return None;
+            return Err(GoogleStateError::Expired);
         }
-        Some(pending)
+        Ok(pending)
     }
 
     /// Exchange the code, check the allowlisted email, and create a session.
@@ -664,6 +688,59 @@ mod tests {
         assert_eq!(
             reloaded.session(&id),
             Some((GOOGLE_SESSION_NAME.to_owned(), Role::Write))
+        );
+    }
+
+    #[test]
+    fn google_state_errors_report_the_failed_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let google = GoogleOAuthConfig::new(
+            "client-id",
+            "client-secret",
+            "https://ci.example.test/auth/google/callback",
+        )
+        .unwrap();
+        let auth = Auth::load(dir.path(), Some(google));
+
+        let (state, _) = auth.begin_google_login("/").unwrap();
+        assert_eq!(
+            auth.take_google_state(&state, None).err(),
+            Some(GoogleStateError::MissingCookie)
+        );
+        assert_eq!(
+            auth.take_google_state(&state, Some("wrong")).err(),
+            Some(GoogleStateError::Mismatch)
+        );
+        assert_eq!(
+            auth.take_google_state(&state, Some("")).err(),
+            Some(GoogleStateError::Mismatch)
+        );
+        assert!(auth.take_google_state(&state, Some(&state)).is_ok());
+        // A state works only once.
+        assert_eq!(
+            auth.take_google_state(&state, Some(&state)).err(),
+            Some(GoogleStateError::Unknown)
+        );
+        assert_eq!(
+            auth.take_google_state("unknown-state", Some("unknown-state"))
+                .err(),
+            Some(GoogleStateError::Unknown)
+        );
+
+        // An expired state is reported as expired and is still consumed.
+        let (state, _) = auth.begin_google_login("/").unwrap();
+        {
+            let inner = auth.inner.as_ref().unwrap();
+            let mut states = inner.oauth_states.lock().unwrap();
+            states.get_mut(&state).unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            auth.take_google_state(&state, Some(&state)).err(),
+            Some(GoogleStateError::Expired)
+        );
+        assert_eq!(
+            auth.take_google_state(&state, Some(&state)).err(),
+            Some(GoogleStateError::Unknown)
         );
     }
 

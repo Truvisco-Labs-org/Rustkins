@@ -457,6 +457,11 @@ values are validated before the server starts.
 - Google returns to `/auth/google/callback`. Rustkins checks a random `state`
   value tied to an HttpOnly cookie, exchanges the code with PKCE `S256`, checks
   the verified email, then creates a write-role browser session.
+- Rustkins logs each `/auth/google` and `/auth/google/callback` request and
+  its result to standard error (the service log file). Lines start with
+  `rustkins: google sign-in` and include the UTC time, the route, the result
+  and the failure reason. Secrets, authorization codes and state values are
+  never logged.
 - Browser sessions use an HttpOnly `SameSite=Lax` cookie with `Max-Age=14400`.
   The cookie has `Secure` when the configured redirect URL uses `https://`.
   Sessions last 4 hours and are saved in `<data-dir>/sessions.json`, so active

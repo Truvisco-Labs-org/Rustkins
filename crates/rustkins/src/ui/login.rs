@@ -6,8 +6,8 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::auth::{
-    OAUTH_STATE_COOKIE, SESSION_COOKIE, SESSION_TTL_SECS, cookie_value, percent_encode,
-    session_cookie,
+    GoogleStateError, OAUTH_STATE_COOKIE, SESSION_COOKIE, SESSION_TTL_SECS, cookie_value,
+    percent_encode, session_cookie,
 };
 use crate::google::GoogleAuthError;
 
@@ -34,6 +34,34 @@ pub(super) struct GoogleCallbackQuery {
     state: Option<String>,
     #[serde(default)]
     error: Option<String>,
+}
+
+/// Write one Google sign-in log line to standard error (the service log file).
+fn google_log(message: impl AsRef<str>) {
+    eprintln!(
+        "rustkins: google sign-in {}: {}",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        message.as_ref()
+    );
+}
+
+/// Keep logged values from external sources on one line and short.
+fn log_field(value: &str) -> String {
+    let mut out: String = value
+        .chars()
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(160)
+        .collect();
+    if value.chars().count() > 160 {
+        out.push_str("...");
+    }
+    out
 }
 
 fn safe_next(next: Option<&str>) -> String {
@@ -193,11 +221,14 @@ pub(super) async fn google_login(
     State(state): State<AppState>,
     query: Result<Query<LoginQuery>, QueryRejection>,
 ) -> Response {
+    google_log("/auth/google: request received");
     if !state.auth.enabled() {
+        google_log("/auth/google: ignored because authentication is disabled");
         return redirect("/");
     }
     let next = safe_next(query.ok().and_then(|Query(query)| query.next).as_deref());
     if !state.auth.google_enabled() {
+        google_log("/auth/google: failed: Google sign-in is not configured");
         return render_login_page(
             &state,
             StatusCode::NOT_FOUND,
@@ -206,6 +237,7 @@ pub(super) async fn google_login(
         );
     }
     let Some((state_id, url)) = state.auth.begin_google_login(&next) else {
+        google_log("/auth/google: failed: could not create OAuth state");
         return render_login_page(
             &state,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -213,6 +245,7 @@ pub(super) async fn google_login(
             Some("Could not start Google sign-in. Try again."),
         );
     };
+    google_log("/auth/google: redirecting to Google");
     let secure = if state.auth.google_uses_https() {
         "; Secure"
     } else {
@@ -240,7 +273,9 @@ pub(super) async fn google_callback(
     headers: HeaderMap,
     query: Result<Query<GoogleCallbackQuery>, QueryRejection>,
 ) -> Response {
+    google_log("/auth/google/callback: request received");
     if !state.auth.enabled() {
+        google_log("/auth/google/callback: ignored because authentication is disabled");
         return redirect("/");
     }
     let secure = if state.auth.google_uses_https() {
@@ -252,6 +287,7 @@ pub(super) async fn google_callback(
         "{OAUTH_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}"
     );
     if !state.auth.google_enabled() {
+        google_log("/auth/google/callback: failed: Google sign-in is not configured");
         return with_set_cookie(
             render_login_page(
                 &state,
@@ -264,7 +300,11 @@ pub(super) async fn google_callback(
     }
     let Query(query) = match query {
         Ok(query) => query,
-        Err(_) => {
+        Err(rejection) => {
+            google_log(format!(
+                "/auth/google/callback: failed: invalid query parameters ({})",
+                log_field(&rejection.body_text())
+            ));
             return with_set_cookie(
                 render_login_page(
                     &state,
@@ -277,6 +317,10 @@ pub(super) async fn google_callback(
         }
     };
     if let Some(error) = query.error {
+        google_log(format!(
+            "/auth/google/callback: failed: Google returned error '{}'",
+            log_field(&error)
+        ));
         let message = if error == "access_denied" {
             "Google sign-in was cancelled."
         } else {
@@ -287,7 +331,12 @@ pub(super) async fn google_callback(
             &clear_state_cookie,
         );
     }
+    let code_present = query.code.is_some();
+    let state_present = query.state.is_some();
     let (Some(code), Some(state_id)) = (query.code, query.state) else {
+        google_log(format!(
+            "/auth/google/callback: failed: incomplete response (code present: {code_present}, state present: {state_present})"
+        ));
         return with_set_cookie(
             render_login_page(
                 &state,
@@ -299,22 +348,36 @@ pub(super) async fn google_callback(
         );
     };
     let cookie_state = cookie_value(&headers, OAUTH_STATE_COOKIE);
-    let Some(pending) = state
+    let pending = match state
         .auth
         .take_google_state(&state_id, cookie_state.as_deref())
-    else {
-        return with_set_cookie(
-            render_login_page(
-                &state,
-                StatusCode::BAD_REQUEST,
-                "/",
-                Some("Google sign-in request is invalid or has expired. Try again."),
-            ),
-            &clear_state_cookie,
-        );
+    {
+        Ok(pending) => pending,
+        Err(reason) => {
+            let detail = match reason {
+                GoogleStateError::MissingCookie => "state cookie is missing",
+                GoogleStateError::Mismatch => "state does not match the state cookie",
+                GoogleStateError::Unknown => "state is unknown or already used",
+                GoogleStateError::Expired => "state expired",
+            };
+            google_log(format!(
+                "/auth/google/callback: failed: {detail} (state cookie present: {})",
+                cookie_state.is_some()
+            ));
+            return with_set_cookie(
+                render_login_page(
+                    &state,
+                    StatusCode::BAD_REQUEST,
+                    "/",
+                    Some("Google sign-in request is invalid or has expired. Try again."),
+                ),
+                &clear_state_cookie,
+            );
+        }
     };
     match state.auth.finish_google_login(&code, &pending).await {
         Ok((session_id, next)) => {
+            google_log("/auth/google/callback: success: signed in with Google");
             let session_cookie = format!(
                 "{SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure}"
             );
@@ -331,17 +394,23 @@ pub(super) async fn google_callback(
             }
             (StatusCode::SEE_OTHER, out_headers).into_response()
         }
-        Err(GoogleAuthError::NotAllowed) => with_set_cookie(
-            render_login_page(
-                &state,
-                StatusCode::FORBIDDEN,
-                &pending.next,
-                Some("This Google account is not allowed to sign in."),
-            ),
-            &clear_state_cookie,
-        ),
+        Err(GoogleAuthError::NotAllowed) => {
+            google_log("/auth/google/callback: failed: Google account is not allowed");
+            with_set_cookie(
+                render_login_page(
+                    &state,
+                    StatusCode::FORBIDDEN,
+                    &pending.next,
+                    Some("This Google account is not allowed to sign in."),
+                ),
+                &clear_state_cookie,
+            )
+        }
         Err(GoogleAuthError::Failed(detail)) => {
-            eprintln!("rustkins: google sign-in failed: {detail}");
+            google_log(format!(
+                "/auth/google/callback: failed: {}",
+                log_field(&detail)
+            ));
             with_set_cookie(
                 render_login_page(
                     &state,
@@ -377,4 +446,29 @@ pub(super) async fn logout_form(State(state): State<AppState>, headers: HeaderMa
         ],
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_field;
+
+    #[test]
+    fn log_field_keeps_values_on_one_line_and_short() {
+        assert_eq!(log_field("invalid_grant"), "invalid_grant");
+        assert_eq!(log_field("a\nb\tc\rd"), "a?b?c?d");
+        assert_eq!(log_field("caf\u{e9}"), "caf?");
+        assert_eq!(
+            log_field("forged\nrustkins: google sign-in"),
+            "forged?rustkins: google sign-in"
+        );
+
+        let short = "x".repeat(160);
+        assert_eq!(log_field(&short), short);
+
+        let long = "y".repeat(161);
+        assert_eq!(log_field(&long), format!("{}...", "y".repeat(160)));
+
+        let wide = "\u{e9}".repeat(161);
+        assert_eq!(log_field(&wide), format!("{}...", "?".repeat(160)));
+    }
 }
